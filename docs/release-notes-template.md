@@ -12,11 +12,11 @@ Built from the launcher's own upstream source - [tag {{TAG}}]({{UPSTREAM_URL}}) 
 
 4. **Offline launch auto-fetch** (`patches/004-offline-auto-fetch.patch`). When an offline launch would stop on missing game files and the account list is all-offline, the launch downloads what is missing first (libraries, assets - the same public downloads an online launch runs) and then starts the game. It works on the first launch of a fresh install as well. A fully cached launch still runs with no internet at all. A download that cannot complete fails the launch with the stock offline message - there is never a half-fetched launch.
 
-The rule across all four: select any Microsoft account and the launcher behaves exactly like the official build - stock dialog, stock demo flow, even for Microsoft accounts that do not own Minecraft. The picker and auto-fetch reliefs switch on only when every account in the list is an offline account; empty lists are untouched. Adding accounts, signing in, and the account list itself are untouched.
+The same rule applies to all four patches: if the account list contains a Microsoft account, the launcher behaves exactly like the official build - stock dialog, stock demo flow, even for Microsoft accounts that do not own Minecraft. The picker and auto-fetch changes apply only when every account is offline; empty lists are untouched. Adding accounts, signing in, and the account list itself are unchanged.
 
 ## Platform builds
 
-Every platform the official release supports is built from the same tag, each with the compiler and Qt configuration the official build of that platform uses (read from the tag's own CI files). None of the builds carry a vendor code signature - this kit holds no signing credentials on any platform - so the integrity check to use is `checksums.txt` below.
+Every platform the official release supports is built from the same tag, each with the compiler and Qt configuration the official build of that platform uses (read from the tag's own CI files). None of the builds are code-signed - this kit has no signing credentials on any platform - so verify downloads with `checksums.txt` below.
 
 - **Windows** (`PrismLauncher.exe`): drop-in replacement for the `prismlauncher.exe` inside an existing official install; see the steps under Install below. Windows SmartScreen may warn about an unsigned exe - "More info", then "Run anyway" after checking the checksum.
 - **Linux / Steam Deck** (`PrismLauncher-Linux-x86_64.AppImage`): one self-contained file, named exactly like the official AppImage it replaces - keep a backup of the original (rename it to `.bak`), drop the patched file in its place, and your menu entry or Steam shortcut keeps working untouched. It carries its own Qt runtime, so unlike Windows there is no version-jump dance at all. Make it executable (`chmod +x`) if the browser stripped that, then run it. On a Steam Deck, desktop mode.
@@ -25,24 +25,23 @@ Every platform the official release supports is built from the same tag, each wi
 
 ## Updating later
 
-Releases also carry a small update helper - plain scripts named `update-*`
-and `launch-*` (`update-prism.cmd`, `launch-prism.cmd`, and
-`update-patcher.ps1` on Windows; `update-patcher.sh` on Linux and macOS).
-Download them from this page and run the matching one: it fetches the
-newest patched build from this repository, verifies it against
-`checksums.txt`, backs the old file up, and swaps the new one in. On
-Windows, `update-launch-enable.cmd` creates a **Prism Launcher (patched)**
-shortcut that checks before starting and then asks with three choices:
-Update, Cancel (nothing happens until the next check), and Skip this
-Update - a skipped version stops being suggested until a newer one
-appears; `--yes` (or `-Yes` on Windows) installs it anyway without
-questions. Linux has the same launch entry through
-`bash update-patcher.sh enable-launch`; macOS can run
-`bash update-patcher.sh launch` from a shortcut. Optional, run by hand, and
-never part of the launcher - the launcher itself stays exactly the four
-patches. A daily background check can be turned on on Windows and Linux;
-on macOS that is not wired up yet, so there the helper updates when you
-run it.
+Every release also includes the optional update helper: plain-text scripts that stay outside the launcher. The launcher itself still contains only the four patches above. The helper downloads the newest patched build from this repository, checks it against `checksums.txt`, keeps the current file as a backup, and swaps the new one in. It is run by hand unless you turn on one of the options below.
+
+To update now:
+
+- **Windows:** put `update-patcher.ps1` and `update-prism.cmd` in the same folder and double-click `update-prism.cmd`.
+- **Linux / Steam Deck:** run `bash update-patcher.sh`.
+- **macOS:** run `bash update-patcher.sh`; it downloads the DMG, verifies it, and replaces the app.
+
+To check for an update before Prism starts:
+
+- **Windows:** run `update-launch-enable.cmd` once. It creates a **Prism Launcher (patched)** shortcut on the Desktop and in the Start Menu. The shortcut checks for a newer build and, if one exists, asks **Update / Cancel / Skip this Update** with Update selected. `launch-prism.cmd` does the same check without creating a shortcut.
+- **Linux:** `bash update-patcher.sh enable-launch` adds a **Prism Launcher (patched)** entry to the application menu. `bash update-patcher.sh disable-launch` removes it.
+- **macOS:** run `bash update-patcher.sh launch` from a shortcut or an Automator app. `enable-launch` prints the command to use.
+
+**Update** installs the new build. **Cancel** leaves the current install alone; in the launch check, Prism then starts as usual. **Skip this Update** does the same and records that release, so the helper stays quiet about it until a newer one appears. `update-patcher.ps1 apply -Yes` on Windows, or `bash update-patcher.sh apply --yes` on Linux and macOS, installs without asking, even a release you skipped before.
+
+A daily background check is available on Windows (`update-check-enable.cmd`) and Linux (`bash update-patcher.sh enable-check`). macOS does not have one yet, so there the helper runs only when you start it.
 
 ## Install
 
@@ -53,7 +52,7 @@ Official first, patched file second - the same order on every platform:
    - Windows: replace the official `prismlauncher.exe` with the attached `PrismLauncher.exe`, keeping a backup of the original.
    - Linux: replace the official AppImage file with the attached one (same name - keep a backup of the original first, and `chmod +x` the new file if the browser stripped the bit).
    - macOS: drag the DMG over Applications, or swap the attached `prismlauncher-macos` into `Contents/MacOS` of the official app and run the re-sign line above.
-3. The launcher afterwards is yours to configure; the built-in updater may offer official builds later - take the official update first (it rights the runtime files on big version jumps), then re-apply this release's patched file.
+3. After that, the launcher is yours to set up. The built-in updater may later offer official builds; if it does, install the official update first (it refreshes the runtime files on big version jumps), then put this release's patched file back.
 
 ## Provenance
 

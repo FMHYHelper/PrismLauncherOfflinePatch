@@ -763,3 +763,19 @@ stages finish in one second.
 
 - Changed: `updater/update-patcher.ps1`, `updater/update-patcher.sh`,
   this section, and KIT-VERSION.
+
+### The release notes explain the helper in plain steps (kit 30)
+
+The `12.0.0` release notes carried the kit 28 "Updating later" text, which
+was hard-wrapped in the middle of sentences and packed manual updates,
+launch shortcuts, skip handling, and background checks into one paragraph.
+It was hard to scan on the release page and read like generated filler.
+
+Kit 30 rewrites that section as short lists: one for updating now, one for
+checking before launch, then a plain explanation of the three answers and
+the background check. It also replaces a few odd phrases elsewhere in the
+template ("reliefs switch on", "rights the runtime files", "the launcher
+afterwards is yours to configure") with ordinary wording. The text still
+says the same things; no behavior changed.
+
+- Changed: `docs/release-notes-template.md`, this section, and KIT-VERSION.
