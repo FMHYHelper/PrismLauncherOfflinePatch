@@ -35,7 +35,7 @@
 #   .update-patcher.json  - marker written next to the installed target; its
 #                           ignored field records a version the user chose
 #                           to skip (a newer release asks again)
-#   *.bak-<timestamp>     - backups; they accumulate, delete old ones by hand
+#   *.bak-<timestamp>[-N] - backups; they accumulate, delete old ones by hand
 #
 # Usage:
 #   bash update-patcher.sh [mode] [--repo owner/name] [--dir path]
@@ -407,6 +407,12 @@ install_linux() {
   info "  checksum verified."
   if [ -f "$TARGET" ]; then
     BACKUP="$TARGET.bak-$(date '+%Y%m%d-%H%M%S')"
+    # Two updates in the same second still get distinct backups.
+    local bak_base="$BACKUP" bak_n=1
+    while [ -e "$BACKUP" ]; do
+      BACKUP="$bak_base-$bak_n"
+      bak_n=$((bak_n + 1))
+    done
     mv "$TARGET" "$BACKUP" || die "could not move the current AppImage aside"
     info "  old file kept as $(basename "$BACKUP")"
   fi
@@ -430,11 +436,11 @@ install_linux() {
   OLD_IGN="$(marker_field ignored "$TARGET_DIR/$MARKER" || true)"
   if [ "$OLD_IGN" = "$TAG" ]; then OLD_IGN=""; fi
   if [ -n "$OLD_IGN" ]; then
-    printf '{"tag":"%s","asset":"%s","sha256":"%s","repo":"%s","target":"%s","installed_at":"%s","helper":"kit-28","ignored":"%s"}\n' \
+    printf '{"tag":"%s","asset":"%s","sha256":"%s","repo":"%s","target":"%s","installed_at":"%s","helper":"kit-29","ignored":"%s"}\n' \
       "$TAG" "$ASSET_NAME" "$GOT" "$REPO" "$TARGET" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$OLD_IGN" > "$TARGET_DIR/$MARKER" \
       || die "could not write the marker file"
   else
-    printf '{"tag":"%s","asset":"%s","sha256":"%s","repo":"%s","target":"%s","installed_at":"%s","helper":"kit-28"}\n' \
+    printf '{"tag":"%s","asset":"%s","sha256":"%s","repo":"%s","target":"%s","installed_at":"%s","helper":"kit-29"}\n' \
       "$TAG" "$ASSET_NAME" "$GOT" "$REPO" "$TARGET" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" > "$TARGET_DIR/$MARKER" \
       || die "could not write the marker file"
   fi
@@ -495,6 +501,12 @@ install_macos() {
   fi
   info "  found $(basename "$SRC_APP") - swapping into $APP_DIR ..."
   BACKUP="${MAC_APP%.app} (backup $(date '+%Y%m%d-%H%M%S')).app"
+  # Two updates in the same second still get distinct backups.
+  local bak_base="${BACKUP%.app}" bak_n=1
+  while [ -e "$BACKUP" ]; do
+    BACKUP="$bak_base-$bak_n.app"
+    bak_n=$((bak_n + 1))
+  done
   mv "$MAC_APP" "$BACKUP" || { hdiutil detach "$VOL" >/dev/null 2>&1 || true; die "could not move the current app aside"; }
   if command -v ditto >/dev/null 2>&1; then
     ditto "$SRC_APP" "$MAC_APP" || { rm -rf "$MAC_APP"; mv "$BACKUP" "$MAC_APP"; hdiutil detach "$VOL" >/dev/null 2>&1 || true; die "copy failed; the old app was put back"; }
@@ -513,11 +525,11 @@ install_macos() {
   OLD_IGN="$(marker_field ignored "$APP_DIR/$MARKER" || true)"
   if [ "$OLD_IGN" = "$TAG" ]; then OLD_IGN=""; fi
   if [ -n "$OLD_IGN" ]; then
-    printf '{"tag":"%s","asset":"%s","sha256":"%s","repo":"%s","target":"%s","installed_at":"%s","helper":"kit-28","ignored":"%s"}\n' \
+    printf '{"tag":"%s","asset":"%s","sha256":"%s","repo":"%s","target":"%s","installed_at":"%s","helper":"kit-29","ignored":"%s"}\n' \
       "$TAG" "$ASSET_NAME" "$GOT" "$REPO" "$MAC_APP" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$OLD_IGN" > "$APP_DIR/$MARKER" \
       || die "could not write the marker file"
   else
-    printf '{"tag":"%s","asset":"%s","sha256":"%s","repo":"%s","target":"%s","installed_at":"%s","helper":"kit-28"}\n' \
+    printf '{"tag":"%s","asset":"%s","sha256":"%s","repo":"%s","target":"%s","installed_at":"%s","helper":"kit-29"}\n' \
       "$TAG" "$ASSET_NAME" "$GOT" "$REPO" "$MAC_APP" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" > "$APP_DIR/$MARKER" \
       || die "could not write the marker file"
   fi

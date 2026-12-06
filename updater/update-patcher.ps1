@@ -33,7 +33,7 @@
 #   .update-patcher.json  - marker written next to the installed exe; its
 #                           ignored field records a version the user chose
 #                           to skip (a newer release asks again)
-#   *.bak-<timestamp>     - backups; they accumulate, delete old ones by hand
+#   *.bak-<timestamp>[-N] - backups; they accumulate, delete old ones by hand
 #
 # Runs on Windows PowerShell 5.1 and pwsh.
 
@@ -307,7 +307,7 @@ function Write-Marker([string]$DirPath, [hashtable]$M) {
 function Add-IgnoreMarker([string]$DirPath, [string]$IgnoredTag) {
     # Records "the user chose to skip this exact version" on the marker,
     # keeping every field it already carries.
-    $rec = @{ helper = 'kit-28' }
+    $rec = @{ helper = 'kit-29' }
     $m = Read-Marker $DirPath
     if ($m) {
         foreach ($p in $m.PSObject.Properties) { $rec[$p.Name] = $p.Value }
@@ -438,8 +438,17 @@ function Resolve-Action([hashtable]$Release, $st, [string]$DirPath) {
 }
 
 function Backup-Path([string]$DirPath) {
+    # Two updates in the same second still get distinct backups: the name
+    # carries a counter when the timestamp path is already taken.
     $stamp = (Get-Date).ToString('yyyyMMdd-HHmmss')
-    return (Join-Path $DirPath ($InstalledName + '.bak-' + $stamp))
+    $base = Join-Path $DirPath ($InstalledName + '.bak-' + $stamp)
+    $path = $base
+    $n = 1
+    while (Test-Path -LiteralPath $path) {
+        $path = $base + '-' + $n
+        $n++
+    }
+    return $path
 }
 
 function Invoke-Update([hashtable]$Release, [string]$DirPath, [bool]$NonInteractive) {
@@ -525,7 +534,7 @@ function Invoke-Update([hashtable]$Release, [string]$DirPath, [bool]$NonInteract
             sha256       = $placed
             repo         = $Repo
             installed_at = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
-            helper       = 'kit-28'
+            helper       = 'kit-29'
         }
         # an ignore of an OLDER version carries forward; installing the
         # ignored version itself is what clears it

@@ -744,3 +744,22 @@ code in the binary.
   `updater/update-launch-disable.cmd`, `scripts/selftest-helper.ps1`,
   `README.md`, `docs/release-notes-template.md`, this section, and
   KIT-VERSION.
+
+### Same-second backups get their own names (kit 29)
+
+The first `12.0.0` self-test run (run #45, 2026-12-06) built every platform,
+then failed the Linux helper self-test on one check: `launch made the third
+backup`. Stages 9 and 12 ran inside the same second, so both updates used the
+same `*.bak-YYYYMMDD-HHMMSS` name. On Linux the second `mv` replaced the
+first backup; the test counted two where it expected three. Windows had the
+same latent flaw with a worse symptom: `Move-Item` refuses to overwrite, so
+a second update in the same second would have aborted.
+
+Both helpers now keep the timestamp and append `-1`, `-2`, ... when that
+path already exists. The marker's `helper` field is `kit-29`; the backup
+naming is the only behavior change. The self-test's existing "third backup"
+check proves the fix: it must now see three distinct backups even when the
+stages finish in one second.
+
+- Changed: `updater/update-patcher.ps1`, `updater/update-patcher.sh`,
+  this section, and KIT-VERSION.
