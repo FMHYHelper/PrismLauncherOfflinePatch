@@ -265,7 +265,13 @@ else {
             Add-Candidate -Tag $newestStable.tag -IsPre $false -BypassExists ([bool]$Force)
         }
         else {
-            Write-Host ("Stable " + $newestStable.tag + " already handled.")
+            if ($Force) {
+                Write-Host ("Force requested; rebuilding " + $newestStable.tag)
+                Add-Candidate -Tag $newestStable.tag -IsPre $false -BypassExists $true
+            }
+            else {
+                Write-Host ("Stable " + $newestStable.tag + " already handled.")
+            }
         }
 
         $baseline = $handledStableVer

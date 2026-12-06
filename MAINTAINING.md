@@ -779,3 +779,20 @@ afterwards is yours to configure") with ordinary wording. The text still
 says the same things; no behavior changed.
 
 - Changed: `docs/release-notes-template.md`, this section, and KIT-VERSION.
+
+### Force rebuild reaches an already-handled stable (kit 31)
+
+Run #75 on BrentTourville was dispatched for `12.0.0` with
+`force_rebuild=true`, but it built nothing and the release kept its old
+notes. The force flag was only read inside branches that add a candidate.
+When the newest stable was already handled and the kit identity hash had
+not changed, the run fell through to "Stable 12.0.0 already handled" and
+ignored `-Force` completely.
+
+The final branch now adds the newest stable as a forced candidate when
+`-Force` is set. A normal run still skips an existing release, and a new
+upstream tag still needs no force. Kit 30 changed only docs and helper
+files, neither of which is part of the identity hash, so this was the
+first rebuild to hit the untouched final branch.
+
+- Changed: `scripts/decide.ps1`, this section, and KIT-VERSION.
