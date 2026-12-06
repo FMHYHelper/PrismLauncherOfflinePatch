@@ -102,10 +102,16 @@ jobs:
     env:
       PRISM_TAG: ${{ matrix.tag }}
       # The macOS preset builds a universal (arm64 + x86_64) binary; the
-      # deployment target comes from the tag's own matrix.
+      # deployment target comes from the tag's own matrix. 12.0.0's ci
+      # preset no longer carries the architectures, so name them here like
+      # upstream's job does; older presets already set the same value.
+      CMAKE_OSX_ARCHITECTURES: "x86_64;arm64"
       MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macosx_target }}
       PRESET: ${{ matrix.preset }}
       BUILD_PLATFORM: official
+      # 12.0.0's single ci preset reads the artifact name from the
+      # environment (Launcher_BUILD_ARTIFACT); older presets ignore it.
+      ARTIFACT_NAME: ${{ matrix.artifact_name }}-Qt6
     steps:
       - name: Check out template
         uses: actions/checkout@v7.0.1
@@ -152,7 +158,19 @@ jobs:
 
       - name: Configure (cmake --preset ${{ matrix.preset }})
         shell: pwsh
-        run: cmake --preset $env:PRESET
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cmakeArgs = @('--preset', $env:PRESET)
+          # 12.0.0's setup-dependencies exports the vcpkg triplet it chose
+          # (x64-windows, x64-linux, universal-osx) and the preset no longer
+          # hardcodes it, so pass it the way upstream's configure step does.
+          # Older tags do not set VCPKG_TRIPLET; nothing is added for them.
+          if ($env:VCPKG_TRIPLET) {
+            $cmakeArgs += '-D', "VCPKG_HOST_TRIPLET=$env:VCPKG_TRIPLET"
+            $cmakeArgs += '-D', "VCPKG_TARGET_TRIPLET=$env:VCPKG_TRIPLET"
+          }
+          & cmake @cmakeArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build
         shell: pwsh

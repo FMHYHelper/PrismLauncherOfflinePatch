@@ -340,9 +340,9 @@ the run. Two fixes cover almost everything:
 - **The patch no longer applies** (upstream edited the same lines of code).
   No broken build gets published - the run simply stops. Updated patches are
   published on the template, and the *Template update available* issue is how
-  you find out (see the next section); sync it in, then rerun. As a stopgap
-  you can rerun the workflow with `upstream_ref` pinned to the last tag that
-  worked.
+  you find out (see the next section); sync it in, then rerun. The patches
+  track the newest upstream tag, so pinning an older `upstream_ref` does not
+  bring the old hunks back - the updated patch set is the fix.
 - **A network hiccup** (Qt download, GitHub API). Just rerun the workflow.
 - **The update helper failed its self-test** (kit 21). Before publishing, a
   run now also drives the helper on real runners on every platform that

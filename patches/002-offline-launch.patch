@@ -1,12 +1,12 @@
 diff --git a/launcher/Application.cpp b/launcher/Application.cpp
-index 2b9433a..af7d53b 100644
+index eb41735..a671517 100644
 --- a/launcher/Application.cpp
 +++ b/launcher/Application.cpp
-@@ -1220,7 +1220,22 @@ bool Application::createSetupWizard()
+@@ -1263,7 +1263,22 @@ bool Application::createSetupWizard()
      bool pasteInterventionRequired = settings()->get("PastebinURL") != "";
      bool validWidgets = m_themeManager->isValidApplicationTheme(settings()->get("ApplicationTheme").toString());
      bool validIcons = m_themeManager->isValidIconTheme(settings()->get("IconTheme").toString());
--    bool login = !m_accounts->anyAccountIsValid() && capabilities() & Application::SupportsMSA;
+-    bool login = !m_accounts->anyAccountIsValid() && (capabilities().testAnyFlags(Application::SupportsMSA));
 +    // PATCH (personal build): when every account in the list is an Offline
 +    // account, the Microsoft login page is not needed. Any MSA account in the
 +    // list, owner or not, keeps stock behavior unchanged.
@@ -22,15 +22,15 @@ index 2b9433a..af7d53b 100644
 +        }
 +        return true;
 +    }();
-+    bool login = !m_accounts->anyAccountIsValid() && !allOffline && capabilities() & Application::SupportsMSA;
++    bool login = !m_accounts->anyAccountIsValid() && !allOffline && (capabilities().testAnyFlags(Application::SupportsMSA));
      bool themeInterventionRequired = !validWidgets || !validIcons;
      bool wizardRequired = javaRequired || languageRequired || pasteInterventionRequired || themeInterventionRequired || askjava || login;
      if (wizardRequired) {
 diff --git a/launcher/LaunchController.cpp b/launcher/LaunchController.cpp
-index 2b88233..e5c415f 100644
+index d52a2a1..62daa3a 100644
 --- a/launcher/LaunchController.cpp
 +++ b/launcher/LaunchController.cpp
-@@ -92,7 +92,13 @@ void LaunchController::decideAccount()
+@@ -93,7 +93,13 @@ void LaunchController::decideAccount()
          m_accountToUse = accounts->at(instanceAccountIndex);
      }
  
@@ -45,7 +45,7 @@ index 2b88233..e5c415f 100644
          // Tell the user they need to log in at least one account in order to play.
          auto reply = CustomMessageBox::selectable(m_parentWidget, tr("No Accounts"),
                                                    tr("In order to play Minecraft, you must have at least one Microsoft "
-@@ -150,8 +156,13 @@ LaunchDecision LaunchController::decideLaunchMode()
+@@ -151,8 +157,13 @@ LaunchDecision LaunchController::decideLaunchMode()
          }
      }
  
@@ -61,18 +61,18 @@ index 2b88233..e5c415f 100644
      }
  
 diff --git a/launcher/ui/pages/instance/VersionPage.cpp b/launcher/ui/pages/instance/VersionPage.cpp
-index fea759b..f5c5d7e 100644
+index c4030b5..fc78b6b 100644
 --- a/launcher/ui/pages/instance/VersionPage.cpp
 +++ b/launcher/ui/pages/instance/VersionPage.cpp
 @@ -69,6 +69,7 @@
- #include "Exception.h"
+ #include "Result.h"
  #include "icons/IconList.h"
  #include "minecraft/PackProfile.h"
 +#include "minecraft/MinecraftLoadAndCheck.h"
  #include "minecraft/auth/AccountList.h"
  
  #include "meta/Index.h"
-@@ -422,7 +423,24 @@ void VersionPage::on_actionChange_version_triggered()
+@@ -399,7 +400,24 @@ void VersionPage::on_actionChange_version_triggered()
  
  void VersionPage::on_actionDownload_All_triggered()
  {
@@ -98,7 +98,7 @@ index fea759b..f5c5d7e 100644
          CustomMessageBox::selectable(this, tr("Error"),
                                       tr("Cannot download Minecraft or update instances unless you have at least "
                                          "one account added.\nPlease add a Microsoft account."),
-@@ -436,6 +454,12 @@ void VersionPage::on_actionDownload_All_triggered()
+@@ -413,6 +431,12 @@ void VersionPage::on_actionDownload_All_triggered()
          return;
      }
      auto task = makeShared<SequentialTask>();

@@ -205,16 +205,26 @@ function Get-UpstreamPlatformRecipe {
     $qm = [regex]::Match($block, 'qt-version:\s*([0-9]+\.[0-9]+\.[0-9]+)')
     if ($qm.Success) { $qtVersion = $qm.Groups[1].Value }
 
+    # Kit 27: 12.0.0 moved the preset out of the matrix entry into one
+    # job-level env shared by every platform (CMAKE_PRESET: ci). Older tags
+    # name it per matrix entry (cmake-preset:); read both, block first.
     $preset = $spec.presetFallback
     $pm = [regex]::Match($block, 'cmake-preset:\s*([A-Za-z0-9_\-]+)')
-    if ($pm.Success) { $preset = $pm.Groups[1].Value }
+    if ($pm.Success) {
+        $preset = $pm.Groups[1].Value
+    }
+    else {
+        $em = [regex]::Match($raw, '(?m)^\s*CMAKE_PRESET:\s*([A-Za-z0-9_\-]+)')
+        if ($em.Success) { $preset = $em.Groups[1].Value }
+    }
 
-    # validate against CMakePresets.json at this ref; fall back sensibly
+    # validate against CMakePresets.json at this ref; fall back sensibly.
+    # 'ci' is the last resort: 12.0.0's single cross-platform preset.
     $presets = Invoke-RestMethod -Uri "$base/CMakePresets.json" -Headers $headers
     $names = @($presets.configurePresets | ForEach-Object { $_.name })
-    $chosen = @($preset, $spec.presetFallback) | Where-Object { $names -contains $_ } | Select-Object -First 1
+    $chosen = @($preset, $spec.presetFallback, 'ci') | Where-Object { $names -contains $_ } | Select-Object -First 1
     if (-not $chosen) {
-        throw "No known $Platform cmake preset exists in CMakePresets.json at $Ref (looked for $preset, $($spec.presetFallback))"
+        throw "No known $Platform cmake preset exists in CMakePresets.json at $Ref (looked for $preset, $($spec.presetFallback), ci)"
     }
 
     $vcvars = ''

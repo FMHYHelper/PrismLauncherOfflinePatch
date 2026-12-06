@@ -110,7 +110,8 @@ parallel, and pools them into one release per tag:
   AppImage is unsigned (the action warns and continues). Its zsync update
   field points at the copy's own releases; it is harmless and unused here,
   since the in-app updater is official-build territory.
-- **macOS universal** (`macos-26`, deployment 12.0, Qt 6.9.3): the DMG,
+- **macOS universal** (`macos-26`; deployment target and Qt come from the
+  tag's matrix - 13.0 and 6.11.2 for 12.0.0, 12.0 and 6.9.3 before it): the DMG,
   the easy whole-app route, plus the bare universal binary
   `prismlauncher-macos` staged out of the freshly packaged bundle for
   the drop-in swap route - documented with its one-line arm64 re-sign in
@@ -124,7 +125,12 @@ parallel, and pools them into one release per tag:
 
 `scripts/common.ps1` reads each platform's matrix entry out of the tag's own
 `build.yml` (`Get-UpstreamPlatformRecipe`) and validates presets against the
-tag's `CMakePresets.json`. Strictness when a recipe cannot be read:
+tag's `CMakePresets.json`. The preset name is read from the matrix entry
+(`cmake-preset:`, older tags) or from the job-level `CMAKE_PRESET:` env
+(12.0.0's single cross-platform `ci` preset); the kit's own build job then
+passes the vcpkg triplet and macOS architectures that 12.0.0 moved out of
+the preset and into the job environment. Strictness when a recipe cannot be
+read:
 
 - Windows recipe on a **stable** tag or a **manual** `upstream_ref`: fatal.
   No build, no release, no state advance - the run shows red and retries.
@@ -643,3 +649,40 @@ changed.
 - Moved: the Windows engine (the Compare-PrismTags rewrite), the
   self-test script (three backup filters), this section, and
   KIT-VERSION.
+
+### The 12.0.0 recipe moved and the patches moved with it (kit 27)
+
+12.0.0 (2026-12-01) broke every scheduled run at the decide job, in
+under twenty seconds, before a compiler started. Two independent
+upstream changes, one in the recipe and one in the source:
+
+- The CMake preset moved out of the build matrix. Every tag through
+  11.1.1 named its preset per matrix entry (`cmake-preset:`) and kept
+  platform presets (`windows_msvc`, `linux`, `macos_universal`) in
+  CMakePresets.json. 12.0.0 collapsed the file to one cross-platform
+  `ci` preset and names it once in the job environment (`CMAKE_PRESET:
+  ci`). The recipe reader now checks the matrix entry first, then the
+  job environment, and accepts `ci` as the last validation candidate.
+  decide prints the same matrix shape as before: preset ci, Qt 6.11.2,
+  macOS deployment 13.0.
+- Two things 12.0.0 moved out of the preset into the job environment
+  are now set by the kit's own build job: the vcpkg triplet (passed at
+  configure time from the VCPKG_TRIPLET the tag's setup-dependencies
+  exports; older tags set none and get nothing) and the macOS universal
+  architectures (CMAKE_OSX_ARCHITECTURES, matching what the old
+  macos_universal preset used to carry). The artifact name is exported
+  as well, because the ci preset reads it from the environment.
+- Patches 002 and 003 no longer applied to 12.0.0 source: the account
+  code kept the same decisions but moved lines, and 12.0.0 rewrote
+  decideLaunchMode's ownership scan and the capability check in
+  createSetupWizard. Both patches were regenerated against the 12.0.0
+  tree; 001 and 004 applied unchanged. All four now apply in order on
+  a clean 12.0.0 checkout.
+- Why the schedule looked silent: the daily run did fire every day,
+  but decide failed before the build matrix existed, so build,
+  self-test and publish were skipped and no release appeared. The fix
+  ships as kit 27; a copy still on kit 26 skips builds by design until
+  it syncs.
+- Moved: the recipe reader (preset discovery), the build job
+  (triplet, architectures, artifact name), patches 002 and 003, this
+  section, and KIT-VERSION.
