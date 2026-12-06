@@ -513,6 +513,9 @@ normally again).
   macOS background check is still deferred - launchd remains unprovable
   from here - and the kit-22 text changes only retire the "next kit"
   promise the old enable-check lines used to make.
+- Kit 28 renamed the visible third answer to **Skip this Update** and
+  reused the same `ignored` marker field. The behavior described above
+  is unchanged; only the button, prompts, and docs use the new label.
 
 ### The self-test's helper capture leaked output into its exit code (kit 23)
 
@@ -686,3 +689,58 @@ upstream changes, one in the recipe and one in the source:
 - Moved: the recipe reader (preset discovery), the build job
   (triplet, architectures, artifact name), patches 002 and 003, this
   section, and KIT-VERSION.
+
+### The launch check asks before opening Prism (kit 28)
+
+The helper could already update on demand and on a daily schedule, but a
+user who only double-clicked Prism never saw it. Kit 28 adds a `launch`
+mode to both engines and a one-time shortcut that runs it before the
+launcher starts. The helper stays outside the launcher: no new patch, no
+code in the binary.
+
+- Windows: `update-launch-enable.cmd` resolves the install folder once,
+  copies the helper to `%LocalAppData%\PrismPatcher`, and writes a
+  **Prism Launcher (patched)** shortcut to the Desktop and Start Menu.
+  The shortcut runs `powershell.exe -WindowStyle Hidden ... launch -Dir
+  <install>`; the console stays hidden and the WinForms dialog appears
+  over the desktop. `launch-prism.cmd` does the same without a shortcut,
+  and `update-launch-disable.cmd` removes the shortcuts.
+- Linux: `enable-launch` writes a `prism-launcher-patched.desktop` entry
+  that runs `update-patcher.sh launch --dir <install>`; `disable-launch`
+  removes it. macOS has the same `launch` mode; `enable-launch` prints
+  the command to put in a shortcut or Automator app for now.
+- The dialog has exactly three answers: **Update** (focused by default,
+  Enter takes it), **Cancel** (close the popup and start the current
+  version), and **Skip this Update** (record this exact tag in the
+  marker's `ignored` field, start the current version, and do not ask
+  again until a newer release appears). A newer release asks again.
+- Update runs the same verified path as `apply`: fetch `checksums.txt`,
+  download, verify SHA-256, back up the old file, swap, write the marker,
+  then start Prism. A failed download or checksum shows a message and
+  starts the current version. No network, a version jump that needs the
+  official update first, or a newer official install all start the
+  current version silently and log the reason.
+- `Resolve-InstallDir` now records the folder it found (or was given) in
+  `%LocalAppData%\PrismPatcher\settings.json`, so a launch check does not
+  ask again. The shell engine already remembers the install through the
+  marker beside the AppImage or app.
+- Both swap routines now put the old file back if the copy, executable
+  bit, or final checksum fails. Before kit 28 a failure after the move
+  could leave the folder without a launcher; that matters more when the
+  swap runs from the launch shortcut.
+- Self-test stages 11 and 12: `launch` with no terminal must cancel and
+  change nothing (no hang, no consent-free update); `launch -Yes` /
+  `--yes` must install through the same verified swap and leave the new
+  marker. Both run with `-NoStart` / `--no-start`, so the sandbox never
+  tries to start a dummy launcher.
+- The self-test's fake older install assumed the release tag had a
+  nonzero patch component. A tag ending in `.0` (`12.0.0`) has no older
+  tag in the same line: Windows now records a stale hash instead (same
+  line, so the jump rule still lets the update proceed) and Linux/macOS
+  use `0.0.1`. Without this, the first `12.0.0` run would read the fake
+  install as newer and skip every stage.
+- Moved: `updater/update-patcher.ps1`, `updater/update-patcher.sh`,
+  `updater/launch-prism.cmd`, `updater/update-launch-enable.cmd`,
+  `updater/update-launch-disable.cmd`, `scripts/selftest-helper.ps1`,
+  `README.md`, `docs/release-notes-template.md`, this section, and
+  KIT-VERSION.

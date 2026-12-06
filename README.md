@@ -98,7 +98,7 @@ with):
 | `PrismLauncher-macOS-<tag>.dmg` | macOS | a complete app, drag to Applications (tutorial below: macOS route 1) |
 | `prismlauncher-macos` | macOS | the bare patched binary, swapped into an official app (tutorial below: macOS route 2) |
 | `source-patches-<tag>.patch` + `checksums.txt` | all | the exact source diff applied, and the expected checksums of every file |
-| `update-patcher.ps1` / `.sh` + the `update-*.cmd` wrappers | all | the optional update helper - plain scripts you download and run yourself (see *Updating with the helper*) |
+| `update-patcher.ps1` / `.sh` + the `.cmd` wrappers | all | the optional update helper - plain scripts you download and run yourself, including the launch check (see *Updating with the helper*) |
 
 Notes worth having in writing:
 
@@ -222,60 +222,78 @@ DMG is the same patched app packaged the official way.
 ## Updating with the helper (optional)
 
 Every release also carries a handful of plain-text scripts named `update-*`
-- the **update helper**. It is not part of the launcher and is never built
-into it: the patched launcher contains exactly the four patches, nothing
-else. The helper is a stand-in for your own hands - it downloads the newest
-release from *this* repository (the copy's repository name is baked into the
-script when that release is published), checks the file against
-`checksums.txt`, backs the old file up, and swaps the new one in. It talks
-to exactly two things: that repository's GitHub API and its download
-servers. The scripts are plain text - read them before running them; that is
-the point of everything here.
+or `launch-*` - the **update helper**. It is not part of the launcher and is
+never built into it: the patched launcher contains exactly the four
+patches, nothing else. The helper is a stand-in for your own hands - it
+downloads the newest release from *this* repository (the copy's repository
+name is baked into the script when that release is published), checks the
+file against `checksums.txt`, backs the old file up, and swaps the new one
+in. It talks to exactly two things: that repository's GitHub API and its
+download servers. The scripts are plain text - read them before running
+them; that is the point of everything here.
 
-**Windows:** download `update-patcher.ps1` and the three `.cmd` wrappers
-into any folder and double-click `update-prism.cmd`. The first run asks
-where your Prism Launcher folder is; every later run compares versions and
-only acts when a newer patched build exists. It also knows the one Windows
-trap from the section above - a version jump needs the official update
-first (the folder's Qt runtime files move with it) - so on a jump it says
-so, waits, and re-applies the patch on its own once the official update has
-run. The wrappers:
+**Windows:** download `update-patcher.ps1` and the `.cmd` wrappers into any
+folder. The first run asks where your Prism Launcher folder is; every later
+run compares versions and only acts when a newer patched build exists. It
+also knows the one Windows trap from the section above - a version jump
+needs the official update first (the folder's Qt runtime files move with
+it) - so on a jump it says so, waits, and re-applies the patch on its own
+once the official update has run. The wrappers:
 
-- `update-prism.cmd` - update now, interactively. When a new build is out,
-  it asks with three choices: **Update**, **Cancel** (nothing happens until
-  the next check), or **Ignore this update** (that exact version stops being
-  suggested; the next release asks again. `update-patcher.ps1 apply -Yes`
-  installs an ignored version anyway, without questions).
+- `update-launch-enable.cmd` - recommended: creates a **Prism Launcher
+  (patched)** shortcut on the Desktop and in the Start Menu. Opening it
+  checks the repository first. If a newer patched build exists it asks
+  **Update / Cancel / Skip this Update**, with Update focused. Update
+  downloads, verifies, backs the old file up, swaps the new one in, then
+  starts Prism. Cancel and Skip both start the current version; Skip also
+  records that exact version and does not ask again until a newer release
+  appears.
+- `launch-prism.cmd` - the same launch check without creating a shortcut.
+  Keep it next to `update-patcher.ps1` and double-click it. If it also sits
+  next to `prismlauncher.exe`, the helper finds the install before the
+  first manual run.
+- `update-prism.cmd` - update now, interactively, without starting Prism.
+  When a new build is out, it asks with the same three choices: **Update**,
+  **Cancel** (nothing happens until the next check), or **Skip this
+  Update** (that exact version stops being suggested; the next release asks
+  again. `update-patcher.ps1 apply -Yes` installs a skipped version anyway,
+  without questions).
 - `update-check-enable.cmd` - optional: a daily background check (a per-user
   scheduled task; no admin rights). It updates silently when the launcher is
   closed and only notifies you when a swap has to wait for you.
 - `update-check-disable.cmd` - remove the background task again.
+- `update-launch-disable.cmd` - remove the launch shortcuts again.
 - `update-patcher.ps1` - the engine; run from a terminal it also has
-  `check` (report only) and `status` modes.
+  `check` (report only), `status`, and `launch` modes.
 
 **Linux and Steam Deck (desktop mode):** download `update-patcher.sh` and
-run `bash update-patcher.sh`. Same deal - checksum, backup, swap in place -
-and the file name never changes, so menu entries and Steam shortcuts keep
-working. The swap is safe even while the launcher is running; the new
-version starts at the next launch. `enable-check` / `disable-check` turn a
-daily systemd user timer on and off. The update question is the same three
-choices (Update / Cancel / Ignore this update), as a small dialog where a
-desktop is present and in the terminal otherwise.
+run `bash update-patcher.sh` for a manual update. Same deal - checksum,
+backup, swap in place - and the file name never changes, so menu entries
+and Steam shortcuts keep working. `bash update-patcher.sh enable-launch`
+adds a **Prism Launcher (patched)** entry to the application menu that runs
+the check before starting; `disable-launch` removes it. The swap is safe
+even while the launcher is running; the new version starts at the next
+launch. `enable-check` / `disable-check` turn a daily systemd user timer on
+and off. The update question is the same three choices (Update / Cancel /
+Skip this Update), as a small dialog where a desktop is present and in the
+terminal otherwise.
 
 **macOS:** the same script - `bash update-patcher.sh` - mounts the new DMG,
 verifies it, and swaps the app. The DMG was fetched by the script itself,
-which leaves no quarantine mark, so Gatekeeper should not ask again. The
-update question is the same three choices (Update / Cancel / Ignore this
-update), as a dialog. The background check is not wired up on macOS yet;
-the manual route works today.
+which leaves no quarantine mark, so Gatekeeper should not ask again. Run
+`bash update-patcher.sh launch` from a shortcut or an Automator app to get
+the launch check; `enable-launch` prints that command today. The update
+question is the same three choices (Update / Cancel / Skip this Update), as
+a dialog. The background check is not wired up on macOS yet; the manual
+route works today.
 
 Wherever the helper asks, the question has the same three answers: Update,
-Cancel, and Ignore this update. Ignoring records the exact version beside
-the install (the `.update-patcher.json` marker's `ignored` field); the
-daily background check then stays silent about that version, and the next
-patched release asks normally again. Installing a version clears an ignore
-of that same version. `apply -Yes` (Windows) or `apply --yes` (Linux and
-macOS) skips every question and installs even an ignored version.
+Cancel, and Skip this Update. Skipping records the exact version beside the
+install (the `.update-patcher.json` marker's `ignored` field); the launch
+check and the daily background check then stay silent about that version,
+and the next patched release asks normally again. Installing a version
+clears a skip of that same version. `apply -Yes` (Windows) or `apply --yes`
+(Linux and macOS) skips every question and installs even a skipped version.
 
 The helper keeps its own record next to the install (`.update-patcher.json`)
 and a log in your profile folder (`%LocalAppData%\PrismPatcher` on Windows,
@@ -502,10 +520,10 @@ release, never inside the launcher (see *Updating with the helper*).
    AppImage, and the macOS pair (DMG plus bare `prismlauncher-macos`
    binary) - plus `source-patches-<tag>.patch` (the exact source diff
    applied), one `checksums.txt` covering every file, and the update
-   helper's plain scripts under `update-*` (see *Updating with the
-   helper*). Nothing else is shipped. (Kit 9 deliberately dropped the old
-   portable zip and tarball attachments; the install tutorials and the
-   version-jump section above carry the reasoning.)
+   helper's plain scripts under `update-*` and `launch-*` (see *Updating
+   with the helper*). Nothing else is shipped. (Kit 9 deliberately dropped
+   the old portable zip and tarball attachments; the install tutorials and
+   the version-jump section above carry the reasoning.)
 5. If nothing upstream changed and the patches are unchanged, the run only
    updates its state file and stops - no build, no release, no spam.
 

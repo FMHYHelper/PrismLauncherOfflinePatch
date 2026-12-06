@@ -6,7 +6,8 @@
 # For the given platform it:
 #   1. stages the helper exactly as publish.ps1 does (source repo baked in),
 #   2. builds a fake install in a sandbox: a copy of the just-built artifact
-#      plus a marker claiming an older version in the same version line,
+#      plus a marker claiming an older version (a stale hash on Windows when
+#      the tag ends in .0, where no older tag exists in the same line),
 #   3. drives the helper's auto mode against a local test release
 #      (-SourceDir: no network, same verify path),
 #   4. asserts: exit 0, marker updated, backup made, checksum verified,
@@ -19,7 +20,11 @@
 #   9. apply with -Yes / --yes installs an ignored version anyway and
 #      clears the ignore record again,
 #   10. apply with no way to ask (CI stdin) must answer "cancel" by itself:
-#       exit 0, nothing changed - the no-hang guarantee.
+#       exit 0, nothing changed - the no-hang guarantee,
+#   11. launch with no way to ask must also cancel safely and start
+#       nothing (the launch shortcut must never update without consent),
+#   12. launch -Yes / --yes installs the update and leaves the new marker,
+#       proving the shortcut's update path uses the same verified swap.
 #
 # A red self-test keeps the release from publishing (the publish job waits
 # on this one). Exit code 0 = all checks passed.
@@ -96,16 +101,22 @@ try {
     # the same-line rule is exactly what lets the update proceed)
     $line = (($Tag -split '\.')[0..1]) -join '.'
     $oldTag = "$line.0"
-    if ($oldTag -eq $Tag) { $oldTag = "$line.0.1" }
+    $markerSha = $assetSha
+    if ($oldTag -eq $Tag) {
+        # Tag already ends in .0, so no older tag exists in the same line.
+        # Windows needs the same line for its jump rule: keep the tag and
+        # record a stale hash instead. Linux and macOS only need an older tag.
+        if ($Platform -eq 'windows') { $markerSha = ('0' * 64) }
+        else { $oldTag = '0.0.1' }
+    }
 
     # ---- 2. fake install ----------------------------------------------------
     if ($Platform -eq 'windows') {
         $sandbox = Join-Path $root 'install'
         New-Item -ItemType Directory -Force -Path $sandbox | Out-Null
         Copy-Item -LiteralPath $assetSrc -Destination (Join-Path $sandbox $installedName)
-        $sha = Get-Sha (Join-Path $sandbox $installedName)
         [IO.File]::WriteAllText((Join-Path $sandbox '.update-patcher.json'),
-            ('{"tag":"' + $oldTag + '","asset":"' + $assetName + '","sha256":"' + $sha +
+            ('{"tag":"' + $oldTag + '","asset":"' + $assetName + '","sha256":"' + $markerSha +
              '","repo":"' + $Repo + '","installed_at":"now","helper":"selftest"}'),
             (New-Object System.Text.UTF8Encoding($false)))
     }
@@ -114,9 +125,8 @@ try {
         New-Item -ItemType Directory -Force -Path $sandbox | Out-Null
         Copy-Item -LiteralPath $assetSrc -Destination (Join-Path $sandbox $installedName)
         & bash -c ("chmod 755 '" + $sandbox + "/" + $installedName + "'")
-        $sha = Get-Sha (Join-Path $sandbox $installedName)
         [IO.File]::WriteAllText((Join-Path $sandbox '.update-patcher.json'),
-            ('{"tag":"' + $oldTag + '","asset":"' + $assetName + '","sha256":"' + $sha +
+            ('{"tag":"' + $oldTag + '","asset":"' + $assetName + '","sha256":"' + $markerSha +
              '","repo":"' + $Repo + '","installed_at":"now","helper":"selftest"}'),
             (New-Object System.Text.UTF8Encoding($false)))
     }
@@ -146,25 +156,28 @@ try {
     # The echo itself must be Write-Host, never Write-Output: a function's own
     # Write-Output rides in the return value just the same (run #33, kit 23's
     # echo put the log lines back inside $rc and every platform died again).
-    function Invoke-Helper([string]$Mode, [string]$SourceOverride, [switch]$Yes) {
+    function Invoke-Helper([string]$Mode, [string]$SourceOverride, [switch]$Yes, [switch]$NoStart) {
         $src = $SourceOverride
         if (-not $src) { $src = $SourceDir }
-        $yesArgs = @()
+        $extra = @()
         if ($Yes) {
-            if ($Platform -eq 'windows') { $yesArgs = @('-Yes') } else { $yesArgs = @('--yes') }
+            if ($Platform -eq 'windows') { $extra += '-Yes' } else { $extra += '--yes' }
+        }
+        if ($NoStart) {
+            if ($Platform -eq 'windows') { $extra += '-NoStart' } else { $extra += '--no-start' }
         }
         $prevEap = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'   # native stderr must not stop us (5.1 trap)
         try {
             if ($Platform -eq 'windows') {
-                $out = & powershell -NoProfile -ExecutionPolicy Bypass -File $helperPs1 $Mode @yesArgs `
+                $out = & powershell -NoProfile -ExecutionPolicy Bypass -File $helperPs1 $Mode @extra `
                     -Repo $Repo -SourceDir $src -Dir (Join-Path $root 'install') 2>&1
             }
             elseif ($Platform -eq 'linux') {
-                $out = & bash $helperSh $Mode @yesArgs --repo $Repo --source-dir $src --dir (Join-Path $root 'install') 2>&1
+                $out = & bash $helperSh $Mode @extra --repo $Repo --source-dir $src --dir (Join-Path $root 'install') 2>&1
             }
             else {
-                $out = & bash $helperSh $Mode @yesArgs --repo $Repo --source-dir $src --app (Join-Path $root 'apps/Prism Launcher.app') 2>&1
+                $out = & bash $helperSh $Mode @extra --repo $Repo --source-dir $src --app (Join-Path $root 'apps/Prism Launcher.app') 2>&1
             }
         }
         finally { $ErrorActionPreference = $prevEap }
@@ -266,7 +279,7 @@ try {
     }
     else {
         [IO.File]::WriteAllText((Join-Path $root 'install/.update-patcher.json'),
-            ('{"tag":"' + $oldTag + '","asset":"' + $assetName + '","sha256":"' + $assetSha +
+            ('{"tag":"' + $oldTag + '","asset":"' + $assetName + '","sha256":"' + $markerSha +
              '","repo":"' + $Repo + '","installed_at":"now","helper":"selftest"}'))
     }
     $rc3 = Invoke-Helper 'auto' $tamper
@@ -323,7 +336,7 @@ try {
     }
     else {
         [IO.File]::WriteAllText($mp,
-            ('{"tag":"' + $oldTag + '","asset":"' + $assetName + '","sha256":"' + $assetSha +
+            ('{"tag":"' + $oldTag + '","asset":"' + $assetName + '","sha256":"' + $markerSha +
              '","repo":"' + $Repo + '","installed_at":"now","helper":"selftest","ignored":"' + $Tag + '"}'))
     }
     $rc6 = Invoke-Helper 'auto' ''
@@ -366,7 +379,7 @@ try {
     }
     else {
         [IO.File]::WriteAllText($mp,
-            ('{"tag":"' + $oldTag + '","asset":"' + $assetName + '","sha256":"' + $assetSha +
+            ('{"tag":"' + $oldTag + '","asset":"' + $assetName + '","sha256":"' + $markerSha +
              '","repo":"' + $Repo + '","installed_at":"now","helper":"selftest"}'))
     }
     $rc8 = Invoke-Helper 'apply' ''
@@ -381,6 +394,58 @@ try {
     else {
         $backups = @(Get-ChildItem (Join-Path $root 'install') -Filter '*.bak-*')
         Check "no extra backup from the cancelled apply" ($backups.Count -eq 2)
+    }
+
+    # ---- 11. launch with no way to ask must cancel safely (no hang) -------------
+    # The launch shortcut runs the same check before Prism starts. With CI
+    # stdin it cannot ask, so it must answer "cancel" by itself: exit 0,
+    # unchanged, and start nothing (the self-test passes --no-start).
+    if ($Platform -eq 'macos') {
+        [IO.File]::WriteAllText($mp,
+            ('{"tag":"' + $oldTag + '","asset":"' + $assetName + '","sha256":"na","repo":"' + $Repo +
+             '","target":"' + (Join-Path $root 'apps/Prism Launcher.app') + '","installed_at":"now","helper":"selftest"}'))
+    }
+    else {
+        [IO.File]::WriteAllText($mp,
+            ('{"tag":"' + $oldTag + '","asset":"' + $assetName + '","sha256":"' + $markerSha +
+             '","repo":"' + $Repo + '","installed_at":"now","helper":"selftest"}'))
+    }
+    $rc9 = Invoke-Helper 'launch' '' -NoStart
+    Check "launch without a terminal cancels safely (exit 0)" ($rc9 -eq 0)
+    $markerNow = Get-Content $mp -Raw
+    Check "launch without a terminal changed nothing" ($markerNow -match ('"tag":"' + [regex]::Escape($oldTag) + '"'))
+    if ($Platform -eq 'macos') {
+        Show-MacApps 'stage 11'
+        $backups = @(Get-ChildItem (Join-Path $root 'apps') -Directory | Where-Object { $_.Name.StartsWith('Prism Launcher (backup ') })
+        Check "no extra backup from the cancelled launch" ($backups.Count -eq 2)
+    }
+    else {
+        $backups = @(Get-ChildItem (Join-Path $root 'install') -Filter '*.bak-*')
+        Check "no extra backup from the cancelled launch" ($backups.Count -eq 2)
+    }
+
+    # ---- 12. launch -Yes installs through the same verified swap -----------------
+    $rc10 = Invoke-Helper 'launch' '' -Yes -NoStart
+    Check "launch with -Yes/--yes exits 0" ($rc10 -eq 0)
+    $markerNow = Get-Content $mp -Raw
+    Check "launch installed $Tag" ($markerNow -match ('"tag":"' + [regex]::Escape($Tag) + '"'))
+    Check "launch cleared the skip record" ($markerNow -notmatch '"ignored"')
+    if ($Platform -eq 'windows') {
+        Check "launch installed the verified asset" ((Get-Sha (Join-Path $root 'install/prismlauncher.exe')) -eq $assetSha)
+        $backups = @(Get-ChildItem (Join-Path $root 'install') -Filter 'prismlauncher.exe.bak-*')
+        Check "launch made the third backup" ($backups.Count -eq 3)
+    }
+    elseif ($Platform -eq 'linux') {
+        Check "launch installed the verified asset" ((Get-Sha (Join-Path (Join-Path $root 'install') $installedName)) -eq $assetSha)
+        $backups = @(Get-ChildItem (Join-Path $root 'install') -Filter '*.AppImage.bak-*')
+        Check "launch made the third backup" ($backups.Count -eq 3)
+    }
+    else {
+        $plistVer4 = & defaults read (Join-Path $root 'apps/Prism Launcher.app/Contents/Info') CFBundleShortVersionString
+        Check "launch app is now $Tag" ("$plistVer4".Trim() -eq $Tag)
+        Show-MacApps 'stage 12'
+        $backups = @(Get-ChildItem (Join-Path $root 'apps') -Directory | Where-Object { $_.Name.StartsWith('Prism Launcher (backup ') })
+        Check "launch made the third backup" ($backups.Count -eq 3)
     }
 
     Write-Output ""

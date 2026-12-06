@@ -10,13 +10,19 @@
 #
 # Modes:
 #   apply          interactive update (the default; run by update-prism.cmd);
-#                  asks Update / Cancel / Ignore this update; -Yes skips the
-#                  questions and installs even an ignored version
+#                  asks Update / Cancel / Skip this Update; -Yes skips the
+#                  questions and installs even a skipped version
+#   launch         check for a newer patched build, ask Update / Cancel /
+#                  Skip this Update when one exists, then start Prism
+#                  (the mode the launch shortcut runs)
 #   auto           non-interactive: update when needed, silent when current
 #                  (the mode the optional background task runs)
 #   check          report only: installed version vs. latest release
 #   enable-check   set up the optional daily background check (Task Scheduler)
 #   disable-check  remove the background task again
+#   enable-launch  create the "Prism Launcher (patched)" shortcuts that run
+#                  the launch check before Prism starts
+#   disable-launch remove those shortcuts again
 #   status         show what is installed and what the background task is
 #
 # The source repository is baked in per release (the repo the asset came
@@ -37,7 +43,10 @@ param(
     [string]$Repo = '{{SOURCE_REPO}}',
     [string]$Dir = '',
     [string]$SourceDir = '',
-    [switch]$Yes
+    [switch]$Yes,
+    [switch]$NoStart,
+    [Parameter(ValueFromRemainingArguments = $true)]
+    [string[]]$Rest = @()
 )
 
 $ErrorActionPreference = 'Stop'
@@ -132,7 +141,7 @@ function Get-ReleaseInfo {
         ) -join "`n")
     }
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-    $rel = Invoke-RestMethod -Uri ("https://api.github.com/repos/" + $Repo + "/releases/latest") -Headers @{ 'User-Agent' = 'prism-patch-update-helper' }
+    $rel = Invoke-RestMethod -Uri ("https://api.github.com/repos/" + $Repo + "/releases/latest") -Headers @{ 'User-Agent' = 'prism-patch-update-helper' } -TimeoutSec 10
     $assets = @{}
     foreach ($a in @($rel.assets)) { $assets[$a.name] = $a.browser_download_url }
     $body = [string]$rel.body
@@ -177,22 +186,51 @@ function Show-Toast([string]$Title, [string]$Body) {
     }
 }
 
+function Show-ErrorBox([string]$Title, [string]$Message) {
+    # A failure the user must see (a chosen update could not be installed).
+    # In CI, or when there is no desktop, it goes to the log instead of
+    # blocking a hidden run.
+    try {
+        if ($env:CI -or -not [Environment]::UserInteractive) {
+            Warn $Message
+            return
+        }
+        Add-Type -AssemblyName System.Windows.Forms
+        [void][System.Windows.Forms.MessageBox]::Show($Message, $Title,
+            [System.Windows.Forms.MessageBoxButtons]::OK,
+            [System.Windows.Forms.MessageBoxIcon]::Warning)
+    }
+    catch { Warn $Message }
+}
+
+function Start-Prism([string]$DirPath, [string[]]$Arguments) {
+    # Starts the launcher from its own folder. The launch check runs before
+    # this, so the file on disk is the newest one the user agreed to.
+    $exePath = Join-Path $DirPath $InstalledName
+    if ($Arguments -and $Arguments.Count -gt 0) {
+        Start-Process -FilePath $exePath -WorkingDirectory $DirPath -ArgumentList $Arguments
+    }
+    else {
+        Start-Process -FilePath $exePath -WorkingDirectory $DirPath
+    }
+}
+
 function Test-LauncherRunning {
     return [bool](Get-Process -Name 'prismlauncher' -ErrorAction SilentlyContinue)
 }
 
-function Get-UpdateChoice([string]$Title, [string]$Message) {
+function Get-UpdateChoice([string]$Title, [string]$Message, [switch]$DialogOnly) {
     # The interactive question with three answers:
     #   update - fetch, verify and swap now
     #   cancel - do nothing until the next check
     #   ignore - record this exact version so it stops being suggested
     #            (a newer version asks again)
-    # A windowed dialog first, the terminal as fallback, and "cancel" - the
+    # A windowed dialog first, the terminal as fallback (unless -DialogOnly:
+    # a hidden launch has no console to type into), and "cancel" - the
     # answer that changes nothing - whenever no question can be asked at
-    # all (redirected input, a service session, the self-test's CI
-    # runners). Never hangs.
+    # all (a service session, the self-test's CI runners). Never hangs.
     try {
-        if ($env:CI -or [Console]::IsInputRedirected -or -not [Environment]::UserInteractive) { return 'cancel' }
+        if ($env:CI -or -not [Environment]::UserInteractive) { return 'cancel' }
     }
     catch { return 'cancel' }
     try {
@@ -200,7 +238,7 @@ function Get-UpdateChoice([string]$Title, [string]$Message) {
         Add-Type -AssemblyName System.Drawing
         $form = New-Object System.Windows.Forms.Form
         $form.Text = $Title
-        $form.ClientSize = New-Object System.Drawing.Size(430, 108)
+        $form.ClientSize = New-Object System.Drawing.Size(430, 124)
         $form.StartPosition = 'CenterScreen'
         $form.FormBorderStyle = 'FixedDialog'
         $form.MaximizeBox = $false
@@ -208,37 +246,44 @@ function Get-UpdateChoice([string]$Title, [string]$Message) {
         $label = New-Object System.Windows.Forms.Label
         $label.Text = $Message
         $label.Location = New-Object System.Drawing.Point(12, 12)
-        $label.Size = New-Object System.Drawing.Size(406, 42)
+        $label.Size = New-Object System.Drawing.Size(406, 56)
         $form.Controls.Add($label)
         $bUpdate = New-Object System.Windows.Forms.Button
         $bUpdate.Text = 'Update'
-        $bUpdate.Location = New-Object System.Drawing.Point(12, 66)
+        $bUpdate.Location = New-Object System.Drawing.Point(12, 82)
         $bUpdate.Size = New-Object System.Drawing.Size(132, 30)
         $bUpdate.DialogResult = [System.Windows.Forms.DialogResult]::Yes
         $form.Controls.Add($bUpdate)
         $bCancel = New-Object System.Windows.Forms.Button
         $bCancel.Text = 'Cancel'
-        $bCancel.Location = New-Object System.Drawing.Point(150, 66)
+        $bCancel.Location = New-Object System.Drawing.Point(150, 82)
         $bCancel.Size = New-Object System.Drawing.Size(132, 30)
         $bCancel.DialogResult = [System.Windows.Forms.DialogResult]::No
         $form.Controls.Add($bCancel)
         $bIgnore = New-Object System.Windows.Forms.Button
-        $bIgnore.Text = 'Ignore this update'
-        $bIgnore.Location = New-Object System.Drawing.Point(288, 66)
+        $bIgnore.Text = 'Skip this Update'
+        $bIgnore.Location = New-Object System.Drawing.Point(288, 82)
         $bIgnore.Size = New-Object System.Drawing.Size(130, 30)
-        $bIgnore.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+        # DialogResult.Ignore is the Skip answer; Cancel stays free for the
+        # window's close button, which means "start the current version".
+        $bIgnore.DialogResult = [System.Windows.Forms.DialogResult]::Ignore
         $form.Controls.Add($bIgnore)
         $form.AcceptButton = $bUpdate
         $form.CancelButton = $bCancel
+        # Update is the default: Enter takes it, and it holds the focus so
+        # the user can choose either of the other two with Tab or the mouse.
+        $form.ActiveControl = $bUpdate
+        $bUpdate.Select()
         $r = $form.ShowDialog()
         if ($r -eq [System.Windows.Forms.DialogResult]::Yes) { return 'update' }
-        if ($r -eq [System.Windows.Forms.DialogResult]::Cancel) { return 'ignore' }
+        if ($r -eq [System.Windows.Forms.DialogResult]::Ignore) { return 'ignore' }
         return 'cancel'
     }
     catch {
+        if ($DialogOnly) { return 'cancel' }
         try {
-            $answer = Read-Host ("  " + $Message + " [Enter = update, i = ignore this update, anything else = cancel]")
-            if ($answer -match '^(i|ign)') { return 'ignore' }
+            $answer = Read-Host ("  " + $Message + " [Enter = update, s = skip this update, anything else = cancel]")
+            if ($answer -match '^(s|sk)') { return 'ignore' }
             if ($answer -match '^(n|no|c|ca)') { return 'cancel' }
             return 'update'
         }
@@ -262,7 +307,7 @@ function Write-Marker([string]$DirPath, [hashtable]$M) {
 function Add-IgnoreMarker([string]$DirPath, [string]$IgnoredTag) {
     # Records "the user chose to skip this exact version" on the marker,
     # keeping every field it already carries.
-    $rec = @{ helper = 'kit-22' }
+    $rec = @{ helper = 'kit-28' }
     $m = Read-Marker $DirPath
     if ($m) {
         foreach ($p in $m.PSObject.Properties) { $rec[$p.Name] = $p.Value }
@@ -272,6 +317,17 @@ function Add-IgnoreMarker([string]$DirPath, [string]$IgnoredTag) {
     Write-Marker $DirPath $rec
 }
 
+function Save-Settings([string]$DirPath) {
+    # Records the folder the launcher lives in, so a later launch check (or
+    # a background run) does not have to ask again.
+    try {
+        if (-not (Test-Path -LiteralPath $StableDir)) { New-Item -ItemType Directory -Force -Path $StableDir | Out-Null }
+        $s = @{ dir = $DirPath; saved_at = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') } | ConvertTo-Json -Compress
+        [IO.File]::WriteAllText((Join-Path $StableDir 'settings.json'), $s + "`n", (New-Object System.Text.UTF8Encoding($false)))
+    }
+    catch { Warn ("could not save the launcher folder: " + $_.Exception.Message) }
+}
+
 function Resolve-InstallDir {
     # The folder holding prismlauncher.exe. -Dir wins; then the helper's
     # recorded setting; then the official installer's default location.
@@ -279,7 +335,9 @@ function Resolve-InstallDir {
         if (-not (Test-Path -LiteralPath (Join-Path $Dir $InstalledName))) {
             Die "no $InstalledName in $Dir"
         }
-        return (Resolve-Path -LiteralPath $Dir).Path
+        $resolved = (Resolve-Path -LiteralPath $Dir).Path
+        Save-Settings $resolved
+        return $resolved
     }
     $settings = $null
     $sp = Join-Path $StableDir 'settings.json'
@@ -287,12 +345,18 @@ function Resolve-InstallDir {
         try { $settings = Get-Content -LiteralPath $sp -Raw | ConvertFrom-Json } catch { $settings = $null }
     }
     if ($settings -and $settings.dir) {
-        if (Test-Path -LiteralPath (Join-Path $settings.dir $InstalledName)) { return $settings.dir }
+        if (Test-Path -LiteralPath (Join-Path $settings.dir $InstalledName)) {
+            Save-Settings $settings.dir
+            return $settings.dir
+        }
         Warn "the recorded folder $($settings.dir) no longer holds the launcher"
     }
     $def = Join-Path $env:LOCALAPPDATA 'Programs\PrismLauncher'
-    if (Test-Path -LiteralPath (Join-Path $def $InstalledName)) { return $def }
-    if ($Mode -eq 'auto' -or $Mode -eq 'check') {
+    if (Test-Path -LiteralPath (Join-Path $def $InstalledName)) {
+        Save-Settings $def
+        return $def
+    }
+    if ($Mode -in @('auto', 'check', 'launch')) {
         Die ("could not find the Prism Launcher folder. Run 'update-prism.cmd' once, " +
              "or pass the folder with -Dir.")
     }
@@ -301,7 +365,9 @@ function Resolve-InstallDir {
     if (-not (Test-Path -LiteralPath (Join-Path $user $InstalledName))) {
         Die "no $InstalledName in $user"
     }
-    return (Resolve-Path -LiteralPath $user).Path
+    $resolved = (Resolve-Path -LiteralPath $user).Path
+    Save-Settings $resolved
+    return $resolved
 }
 
 function Get-InstalledState([string]$DirPath) {
@@ -418,20 +484,40 @@ function Invoke-Update([hashtable]$Release, [string]$DirPath, [bool]$NonInteract
             }
             $choice = Get-UpdateChoice 'Prism Launcher (patched)' ("Install " + $Release.tag + " now? The current file is backed up first.")
             if ($choice -eq 'ignore') {
-                Add-IgnoreMarker $DirPath $Release.tag
-                Info ("  " + $Release.tag + " is noted as ignored - it will not be suggested again")
-                Info "  (a newer version still asks; 'apply -Yes' installs it anyway)."
-                Add-Log ("update " + $Release.tag + " ignored (user choice)")
-                return 'ignored'
+                if (Test-Path -LiteralPath (Join-Path $DirPath $MarkerName)) {
+                    Add-IgnoreMarker $DirPath $Release.tag
+                    Info ("  " + $Release.tag + " is noted as skipped - it will not be suggested again")
+                    Info "  (a newer version still asks; 'apply -Yes' installs it anyway)."
+                    Add-Log ("update " + $Release.tag + " skipped (user choice)")
+                    return 'ignored'
+                }
+                Info "  nothing was changed (there is no marker to remember the skip)."
+                return 'cancelled'
             }
             if ($choice -ne 'update') { Info "  cancelled; nothing changed."; return 'cancelled' }
         }
 
         $backup = Backup-Path $DirPath
         Move-Item -LiteralPath $exePath -Destination $backup
-        Copy-Item -LiteralPath (Join-Path $tmp $AssetName) -Destination $exePath
-        $placed = Get-FileSha $exePath
-        if ($placed -ne $expected) { Die "the swapped file does not match the verified checksum - inspect $DirPath" }
+        $placed = ''
+        try {
+            Copy-Item -LiteralPath (Join-Path $tmp $AssetName) -Destination $exePath
+            $placed = Get-FileSha $exePath
+            if ($placed -ne $expected) {
+                throw ("the swapped file does not match the verified checksum - expected " + $expected + ", got " + $placed)
+            }
+        }
+        catch {
+            # Put the old exe back before reporting: a failed swap must not
+            # leave the folder without a launcher, especially when this ran
+            # from the launch shortcut.
+            if (Test-Path -LiteralPath $backup) {
+                if (Test-Path -LiteralPath $exePath) { Remove-Item -LiteralPath $exePath -Force }
+                Move-Item -LiteralPath $backup -Destination $exePath
+                Info "  the update failed; the old launcher was put back."
+            }
+            throw
+        }
 
         $wm = @{
             tag          = $Release.tag
@@ -439,7 +525,7 @@ function Invoke-Update([hashtable]$Release, [string]$DirPath, [bool]$NonInteract
             sha256       = $placed
             repo         = $Repo
             installed_at = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
-            helper       = 'kit-22'
+            helper       = 'kit-28'
         }
         # an ignore of an OLDER version carries forward; installing the
         # ignored version itself is what clears it
@@ -485,7 +571,7 @@ function Enable-Check {
     Add-Log "background check enabled (daily 12:00, catch-up when the machine was off)"
     Info ("Background check is on: a hidden daily task '" + $TaskName + "' runs at 12:00 and")
     Info "catches up after a missed slot. It updates silently when the launcher is closed,"
-    Info "stays silent about a version you chose to ignore, and only notifies when a"
+    Info "stays silent about a version you chose to skip, and only notifies when a"
     Info "swap must wait for you. Everything it does lands in"
     Info ("  " + $BkLog)
     Info "Remove it anytime with update-check-disable.cmd."
@@ -510,6 +596,86 @@ function Get-TaskState {
     return 'not installed'
 }
 
+# ------------------------------------------------------------ launch check ----
+
+function Get-LaunchShortcutPaths {
+    $paths = New-Object System.Collections.Generic.List[string]
+    $desktop = [Environment]::GetFolderPath('Desktop')
+    if ($desktop) { $paths.Add((Join-Path $desktop 'Prism Launcher (patched).lnk')) }
+    $programs = [Environment]::GetFolderPath('Programs')
+    if ($programs) { $paths.Add((Join-Path $programs 'Prism Launcher (patched).lnk')) }
+    return @($paths | Select-Object -Unique)
+}
+
+function Enable-Launch {
+    # Creates a shortcut that runs the launch check in a hidden PowerShell,
+    # then starts Prism. The helper copy in the stable folder keeps the
+    # shortcut working after the download folder is deleted.
+    if ($env:OS -ne 'Windows_NT') {
+        Info "The launch shortcut is a Windows feature; on Linux or macOS run:"
+        Info "  update-patcher.sh launch"
+        return
+    }
+    $dir = Resolve-InstallDir
+    if (-not (Test-Path -LiteralPath $StableDir)) { New-Item -ItemType Directory -Force -Path $StableDir | Out-Null }
+    $stableScript = Join-Path $StableDir 'update-patcher.ps1'
+    $srcPath = [IO.Path]::GetFullPath($PSCommandPath)
+    $dstPath = [IO.Path]::GetFullPath($stableScript)
+    if ($srcPath -ne $dstPath) {
+        Copy-Item -LiteralPath $srcPath -Destination $stableScript -Force
+    }
+
+    $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    if (-not (Test-Path -LiteralPath $ps)) {
+        $ps = (Get-Command powershell.exe -ErrorAction Stop).Source
+    }
+    $exePath = Join-Path $dir $InstalledName
+    $arguments = '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $stableScript +
+                 '" launch -Dir "' + $dir + '"'
+    $shell = New-Object -ComObject WScript.Shell
+    $made = 0
+    foreach ($lnk in (Get-LaunchShortcutPaths)) {
+        $parent = Split-Path -Parent $lnk
+        if (-not (Test-Path -LiteralPath $parent)) { continue }
+        $sc = $shell.CreateShortcut($lnk)
+        $sc.TargetPath = $ps
+        $sc.Arguments = $arguments
+        $sc.WorkingDirectory = $dir
+        $sc.IconLocation = ($exePath + ',0')
+        $sc.Description = 'Prism Launcher (patched) - checks for a newer patched build before it starts'
+        $sc.Save()
+        Info ("  shortcut: " + $lnk)
+        $made++
+    }
+    if ($made -eq 0) { Die "could not find a Desktop or Start Menu folder for the shortcut" }
+    Add-Log ("launch check enabled for " + $dir)
+    Info "Launch check is on. Start Prism from 'Prism Launcher (patched)' from now on."
+    Info "It asks before updating; Cancel still starts the current version."
+}
+
+function Disable-Launch {
+    if ($env:OS -ne 'Windows_NT') {
+        Info "Nothing to remove on this platform; delete the launcher entry you made by hand."
+        return
+    }
+    $removed = 0
+    foreach ($lnk in (Get-LaunchShortcutPaths)) {
+        if (Test-Path -LiteralPath $lnk) {
+            Remove-Item -LiteralPath $lnk -Force
+            Info ("  removed: " + $lnk)
+            $removed++
+        }
+    }
+    if ($removed -eq 0) {
+        Info "Launch check is already off; nothing to do."
+    }
+    else {
+        Add-Log "launch check disabled"
+        Info "The helper copy and the log stay in:"
+        Info ("  " + $StableDir)
+    }
+}
+
 # ------------------------------------------------------------------ main ----
 
 $release = $null
@@ -526,7 +692,7 @@ switch ($Mode) {
         if (-not $st.intact -and $st.via -eq 'marker') { Warn "the exe no longer matches what the helper installed (official update ran?)" }
         if ((Compare-PrismTags $st.tag $release.tag) -lt 0) {
             if ($st.ignored -eq $release.tag) {
-                Info ("The available update (" + $release.tag + ") is the one you chose to ignore;")
+                Info ("The available update (" + $release.tag + ") is the one you chose to skip;")
                 Info "'update-patcher.ps1 apply -Yes' installs it anyway."
             } else {
                 Info "An update is available - run update-prism.cmd to apply it."
@@ -541,7 +707,7 @@ switch ($Mode) {
         Info ("Source repository:  " + $Repo)
         Info ("Latest release:     " + $release.tag)
         Info ("Installed:          " + $(if ($st.tag) { $st.tag + " (" + $st.via + ", intact: " + $st.intact + ")" } else { 'unknown' }))
-        if ($st.ignored) { Info ("Ignored version:    " + $st.ignored) }
+        if ($st.ignored) { Info ("Skipped version:    " + $st.ignored) }
         Info ("Background task:    " + (Get-TaskState))
         if (Test-Path -LiteralPath $BkLog) { Info ("Log:                " + $BkLog) }
     }
@@ -568,7 +734,7 @@ switch ($Mode) {
         }
         else {
             if ($st.ignored -eq $release.tag -and -not $Yes) {
-                Info ("You chose to ignore " + $release.tag + ", so the helper does not suggest it again.")
+                Info ("You chose to skip " + $release.tag + ", so the helper does not suggest it again.")
                 Info "The next patched release will ask normally. To install this one anyway:"
                 Info "  update-patcher.ps1 apply -Yes"
                 Info "Nothing was changed."
@@ -588,6 +754,92 @@ switch ($Mode) {
                 }
                 Info ""
                 $null = Invoke-Update $release $dir $Yes
+            }
+        }
+    }
+    'launch' {
+        # Runs before Prism starts. A newer patched build asks with the
+        # three choices; anything else (no update, no network, a version
+        # jump that needs the official update first) just starts the
+        # current launcher. The check is allowed to fail silently: an
+        # offline launch must still work. The finally block is the promise
+        # that Prism opens even when the check itself breaks.
+        $dir = $null
+        try { $dir = Resolve-InstallDir }
+        catch {
+            Show-ErrorBox 'Prism Launcher (patched)' ($_.Exception.Message + "`n`nThe launcher was not started.")
+            return
+        }
+        try {
+            if (Test-LauncherRunning) {
+                # The user opened the shortcut while Prism was already
+                # running; starting another copy is the launcher's business.
+                return
+            }
+            $st = Get-InstalledState $dir
+            $release = $null
+            try { $release = Get-ReleaseInfo }
+            catch { Add-Log ("launch check skipped: " + $_.Exception.Message) }
+
+            if ($release) {
+                $action = Resolve-Action $release $st $dir
+                if ($action -eq 'update') {
+                    if ($st.ignored -eq $release.tag -and -not $Yes) {
+                        Add-Log ("launch: " + $release.tag + " skipped (user choice)")
+                    }
+                    else {
+                        $choice = 'cancel'
+                        if ($Yes) {
+                            $choice = 'update'
+                        }
+                        else {
+                            $installedRef = Get-DisplayRef $st $dir
+                            $haveText = if ($installedRef) { "you have " + $installedRef } else { "no patched build is recorded" }
+                            $choice = Get-UpdateChoice 'Prism Launcher (patched)' (
+                                "Prism " + $release.tag + " is available (" + $haveText + "). Update now?") -DialogOnly
+                        }
+                        if ($choice -eq 'update') {
+                            try {
+                                $r = Invoke-Update $release $dir $true
+                                if ($r -eq 'updated') { Add-Log ("launch update to " + $release.tag) }
+                                elseif ($r -eq 'deferred') { Add-Log ("launch update to " + $release.tag + " deferred") }
+                            }
+                            catch {
+                                Add-Log ("launch update failed: " + $_.Exception.Message)
+                                Show-ErrorBox 'Prism Launcher (patched)' (
+                                    "The update could not be installed:`n" + $_.Exception.Message +
+                                    "`n`nThe current version will start.")
+                            }
+                        }
+                        elseif ($choice -eq 'ignore') {
+                            # Skip needs a marker to remember the version. On
+                            # a folder the helper has never installed into
+                            # there is nothing to record, so leave it alone.
+                            if (Test-Path -LiteralPath (Join-Path $dir $MarkerName)) {
+                                Add-IgnoreMarker $dir $release.tag
+                                Add-Log ("launch: " + $release.tag + " skipped (user choice)")
+                            }
+                            else {
+                                Add-Log ("launch: " + $release.tag + " skip not recorded (no marker yet)")
+                            }
+                        }
+                    }
+                }
+                elseif ($action -eq 'wait-jump') {
+                    Add-Log ("launch: " + $release.tag + " needs the official update first; starting current")
+                }
+                elseif ($action -eq 'wait-newer-official') {
+                    Add-Log ("launch: the official build is newer than " + $release.tag + "; starting current")
+                }
+            }
+        }
+        catch {
+            Add-Log ("launch check failed: " + $_.Exception.Message)
+        }
+        finally {
+            if (-not $NoStart) {
+                try { Start-Prism $dir $Rest }
+                catch { Show-ErrorBox 'Prism Launcher (patched)' ("Could not start Prism:`n" + $_.Exception.Message) }
             }
         }
     }
@@ -617,7 +869,7 @@ switch ($Mode) {
         elseif ($st.ignored -eq $release.tag) {
             # the user said no to exactly this version; the scheduled run
             # stays silent until a NEWER release asks
-            Add-Log ("update " + $release.tag + " skipped: it is the version you chose to ignore (apply -Yes installs it anyway)")
+            Add-Log ("update " + $release.tag + " skipped: it is the version you chose to skip (apply -Yes installs it anyway)")
         }
         else {
             if (-not $st.intact -and $st.via -eq 'marker') {
@@ -634,7 +886,9 @@ switch ($Mode) {
     }
     'enable-check'  { Enable-Check }
     'disable-check' { Disable-Check }
+    'enable-launch' { Enable-Launch }
+    'disable-launch' { Disable-Launch }
     default {
-        Die "unknown mode '$Mode'. Use: apply | auto | check | enable-check | disable-check | status"
+        Die "unknown mode '$Mode'. Use: apply | launch | auto | check | enable-check | disable-check | enable-launch | disable-launch | status"
     }
 }

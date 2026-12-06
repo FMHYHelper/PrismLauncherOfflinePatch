@@ -11,14 +11,20 @@
 #
 # Modes:
 #   apply          interactive update (the default); asks Update / Cancel /
-#                  Ignore this update (--yes skips the questions and installs
-#                  even an ignored version)
+#                  Skip this Update (--yes skips the questions and installs
+#                  even a skipped version)
+#   launch         check for a newer patched build, ask Update / Cancel /
+#                  Skip this Update when one exists, then start Prism
+#                  (the mode a launcher entry runs)
 #   auto           non-interactive: update when needed, silent when current
 #                  (the mode the optional background timer runs)
 #   check          report only: installed version vs. latest release
 #   enable-check   set up the optional daily background check
 #                  (Linux: a systemd user timer; macOS: not yet)
 #   disable-check  remove the background timer again
+#   enable-launch  add a "Prism Launcher (patched)" entry that runs the
+#                  launch check before Prism starts (Linux)
+#   disable-launch remove that entry again
 #   status         show what is installed and what the timer is
 #
 # The source repository is baked in per release (the repo the asset came
@@ -34,6 +40,7 @@
 # Usage:
 #   bash update-patcher.sh [mode] [--repo owner/name] [--dir path]
 #        [--app "/Applications/Prism Launcher.app"] [--source-dir path] [--yes]
+#        [--no-start]
 
 set -u
 
@@ -48,6 +55,8 @@ APP=""
 SRCDIR=""
 TMPD=""
 YES=""
+NO_START=""
+LAUNCH_AFTER=0
 # globals the flow functions share:
 TAG=""
 ASSET_NAME=""
@@ -56,24 +65,37 @@ SUMFILE=""
 TARGET=""
 MAC_APP=""
 
-cleanup() { if [ -n "$TMPD" ] && [ -d "$TMPD" ]; then rm -rf "$TMPD"; fi; }
+cleanup() {
+  if [ -n "$TMPD" ] && [ -d "$TMPD" ]; then rm -rf "$TMPD"; fi
+  # A launch check exits through several branches, including a failed
+  # download. Whatever happened, the user still asked for Prism to open.
+  if [ "$LAUNCH_AFTER" = "1" ]; then start_prism; fi
+}
 trap cleanup EXIT
 
 info() { printf '%s\n' "$*"; }
 warn() { printf '  note: %s\n' "$*"; }
-die()  { printf 'error: %s\n' "$*" >&2; exit 1; }
+die()  {
+  printf 'error: %s\n' "$*" >&2
+  # From a launch entry there is no terminal to read the message; put it on
+  # the desktop so a failed chosen update does not look like a silent hang.
+  if [ "$LAUNCH_AFTER" = "1" ]; then notify "Update failed: $*"; fi
+  exit 1
+}
+release_error() { printf 'error: %s\n' "$*" >&2; return 1; }
 
 # ------------------------------------------------------------- arguments ----
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    apply|auto|check|enable-check|disable-check|status) MODE="$1"; shift ;;
+    apply|launch|auto|check|enable-check|disable-check|enable-launch|disable-launch|status) MODE="$1"; shift ;;
     --repo)       [ $# -ge 2 ] || die "--repo needs a value";      REPO="$2";   shift 2 ;;
     --dir)        [ $# -ge 2 ] || die "--dir needs a value";       DIR="$2";    shift 2 ;;
     --app)        [ $# -ge 2 ] || die "--app needs a value";       APP="$2";    shift 2 ;;
     --source-dir) [ $# -ge 2 ] || die "--source-dir needs a value"; SRCDIR="$2"; shift 2 ;;
     --yes)        YES=1; shift ;;
-    *) die "unknown argument: $1 (modes: apply | auto | check | enable-check | disable-check | status)" ;;
+    --no-start)   NO_START=1; shift ;;
+    *) die "unknown argument: $1 (modes: apply | launch | auto | check | enable-check | disable-check | enable-launch | disable-launch | status)" ;;
   esac
 done
 
@@ -149,6 +171,71 @@ notify() {
   fi
 }
 
+start_prism() {
+  # The launch check always ends here. With --no-start (the self-test) it
+  # only proves the check path; otherwise the launcher starts detached so
+  # the helper can exit.
+  [ -n "$NO_START" ] && return 0
+  if [ "$OS" = "Darwin" ]; then
+    [ -n "$MAC_APP" ] || return 0
+    open "$MAC_APP" >/dev/null 2>&1 &
+    return 0
+  fi
+  [ -n "$TARGET" ] || return 0
+  if command -v setsid >/dev/null 2>&1; then
+    setsid "$TARGET" >/dev/null 2>&1 &
+  else
+    nohup "$TARGET" >/dev/null 2>&1 &
+  fi
+}
+
+enable_launch() {
+  if [ "$OS" = "Darwin" ]; then
+    info "macOS: make a shortcut that runs this command at launch:"
+    info "  bash \"$(cd "$(dirname "$0")" && pwd)/update-patcher.sh\" launch"
+    info "The launch check works today; a Finder app wrapper is not built yet."
+    return 0
+  fi
+  find_linux_target
+  mkdir -p "$STABLE" || die "could not create $STABLE"
+  SRC="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+  if [ "$SRC" != "$STABLE/update-patcher.sh" ]; then
+    cp "$SRC" "$STABLE/update-patcher.sh" || die "could not copy the script"
+  fi
+  chmod 755 "$STABLE/update-patcher.sh" 2>/dev/null || true
+  mkdir -p "$HOME/.local/share/applications" || die "could not create the application menu folder"
+  ENTRY="$HOME/.local/share/applications/prism-launcher-patched.desktop"
+  cat > "$ENTRY" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Prism Launcher (patched)
+Comment=Check for a newer patched build, then start Prism Launcher
+Exec=bash "$STABLE/update-patcher.sh" launch --dir "$(dirname "$TARGET")"
+Icon=applications-games
+Terminal=false
+Categories=Game;
+EOF
+  chmod 755 "$ENTRY" 2>/dev/null || true
+  add_log "launch check enabled for $(dirname "$TARGET")"
+  info "Launch check is on: 'Prism Launcher (patched)' is in your application menu."
+  info "It asks before updating; Cancel still starts the current version."
+}
+
+disable_launch() {
+  if [ "$OS" = "Darwin" ]; then
+    info "Nothing to remove on macOS; delete the shortcut you made by hand."
+    return 0
+  fi
+  ENTRY="$HOME/.local/share/applications/prism-launcher-patched.desktop"
+  if [ -f "$ENTRY" ]; then
+    rm -f "$ENTRY"
+    add_log "launch check disabled"
+    info "Launch entry removed."
+  else
+    info "Launch check is already off; nothing to do."
+  fi
+}
+
 ask_choice() { # $1 = version; prints one of: update | cancel | ignore
   # The three answers:
   #   update - fetch, verify and swap now
@@ -157,39 +244,55 @@ ask_choice() { # $1 = version; prints one of: update | cancel | ignore
   #            (a newer version asks again)
   # A desktop dialog first where one exists, the terminal otherwise, and
   # "cancel" - the answer that changes nothing - whenever no question can
-  # be asked at all (no terminal, the self-test's CI runners). Never hangs.
-  if [ -n "${CI:-}" ] || [ ! -t 0 ]; then printf 'cancel\n'; return; fi
+  # be asked at all (CI, or no terminal and no desktop dialog). Never hangs.
+  if [ -n "${CI:-}" ]; then printf 'cancel\n'; return; fi
   if [ "$OS" = "Darwin" ] && command -v osascript >/dev/null 2>&1; then
     local btn
-    btn="$(osascript -e "display dialog \"Update to $1 now?\" with title \"Prism Launcher (patched)\" buttons {\"Update\", \"Cancel\", \"Ignore this update\"} default button \"Update\"" 2>/dev/null |
+    btn="$(osascript -e "display dialog \"Update to $1 now?\" with title \"Prism Launcher (patched)\" buttons {\"Update\", \"Cancel\", \"Skip this Update\"} default button \"Update\"" 2>/dev/null |
       sed -n 's/.*button returned://p')"
     case "$btn" in
       Update)              printf 'update\n'; return ;;
-      "Ignore this update") printf 'ignore\n'; return ;;
+      "Skip this Update")  printf 'ignore\n'; return ;;
       Cancel)              printf 'cancel\n'; return ;;
       *) ;;  # osascript could not show a dialog - ask in the terminal
     esac
   fi
-  if [ "$OS" = "Linux" ] && command -v zenity >/dev/null 2>&1; then
+  if [ "$OS" = "Linux" ] && command -v kdialog >/dev/null 2>&1; then
     local pick rc
-    pick="$(zenity --list --title 'Prism Launcher (patched)' --text "Update to $1 now?" \
-      --column Choice 'Update' 'Cancel' 'Ignore this update' 2>/dev/null)"
+    pick="$(kdialog --title 'Prism Launcher (patched)' --menu "Update to $1 now?" \
+      update 'Update' cancel 'Cancel' skip 'Skip this Update' 2>/dev/null)"
     rc=$?
     if [ "$rc" -eq 0 ]; then
       case "$pick" in
-        Update)               printf 'update\n'; return ;;
-        "Ignore this update") printf 'ignore\n'; return ;;
-        *)                    printf 'cancel\n'; return ;;
+        update) printf 'update\n'; return ;;
+        skip)   printf 'ignore\n'; return ;;
+        *)      printf 'cancel\n'; return ;;
+      esac
+    fi
+    if [ "$rc" -eq 1 ]; then printf 'cancel\n'; return; fi
+    # any other kdialog failure (no display) - try the next dialog
+  fi
+  if [ "$OS" = "Linux" ] && command -v zenity >/dev/null 2>&1; then
+    local pick rc
+    pick="$(zenity --list --title 'Prism Launcher (patched)' --text "Update to $1 now?" \
+      --column Choice 'Update' 'Cancel' 'Skip this Update' 2>/dev/null)"
+    rc=$?
+    if [ "$rc" -eq 0 ]; then
+      case "$pick" in
+        Update)              printf 'update\n'; return ;;
+        "Skip this Update")  printf 'ignore\n'; return ;;
+        *)                   printf 'cancel\n'; return ;;
       esac
     fi
     if [ "$rc" -eq 1 ]; then printf 'cancel\n'; return; fi
     # any other zenity failure (no display) - ask in the terminal
   fi
-  printf 'Update to %s now? [Enter = update, i = ignore this update, anything else = cancel] ' "$1"
+  if [ ! -t 0 ]; then printf 'cancel\n'; return; fi
+  printf 'Update to %s now? [Enter = update, s = skip this update, anything else = cancel] ' "$1"
   local answer
   read -r answer || { printf 'cancel\n'; return; }
   case "$answer" in
-    [Ii]|ign*|Ign*|IGN*) printf 'ignore\n' ;;
+    [Ss]|sk*|Sk*|SK*)    printf 'ignore\n' ;;
     [Nn]|n*|[Cc]|c*)     printf 'cancel\n' ;;
     *)                   printf 'update\n' ;;
   esac
@@ -227,31 +330,31 @@ fetch() { # $1 = url, $2 = output file
 
 get_release() {
   if [ -n "$SRCDIR" ]; then
-    [ -f "$SRCDIR/tag.txt" ] || die "tag.txt missing in $SRCDIR"
+    [ -f "$SRCDIR/tag.txt" ] || { release_error "tag.txt missing in $SRCDIR"; return 1; }
     TAG="$(tr -d ' \r\n' < "$SRCDIR/tag.txt")"
     if [ "$OS" = "Linux" ]; then ASSET_NAME="$ASSET_LINUX"; else ASSET_NAME="PrismLauncher-macOS-$TAG.dmg"; fi
-    [ -f "$SRCDIR/$ASSET_NAME" ] || die "this test release has no $ASSET_NAME"
+    [ -f "$SRCDIR/$ASSET_NAME" ] || { release_error "this test release has no $ASSET_NAME"; return 1; }
     ASSET_URL="$SRCDIR/$ASSET_NAME"
     return 0
   fi
   command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 || \
-    die "need curl or wget to reach GitHub"
+    { release_error "need curl or wget to reach GitHub"; return 1; }
   if command -v curl >/dev/null 2>&1; then
-    JSON="$(curl -fsSL -H 'User-Agent: prism-patch-update-helper' \
-      "https://api.github.com/repos/$REPO/releases/latest")" || die "could not reach the GitHub API"
+    JSON="$(curl -fsSL --connect-timeout 5 --max-time 20 -H 'User-Agent: prism-patch-update-helper' \
+      "https://api.github.com/repos/$REPO/releases/latest")" || { release_error "could not reach the GitHub API"; return 1; }
   else
-    JSON="$(wget -qO- -U 'prism-patch-update-helper' \
-      "https://api.github.com/repos/$REPO/releases/latest")" || die "could not reach the GitHub API"
+    JSON="$(wget -qO- --timeout=20 --tries=1 -U 'prism-patch-update-helper' \
+      "https://api.github.com/repos/$REPO/releases/latest")" || { release_error "could not reach the GitHub API"; return 1; }
   fi
   TAG="$(printf '%s' "$JSON" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
-  [ -n "$TAG" ] || die "could not read the latest release tag (rate limit?)"
+  [ -n "$TAG" ] || { release_error "could not read the latest release tag (rate limit?)"; return 1; }
   if [ "$OS" = "Linux" ]; then ASSET_NAME="$ASSET_LINUX"; else ASSET_NAME="PrismLauncher-macOS-$TAG.dmg"; fi
   ASSET_URL="$(printf '%s' "$JSON" | grep -o '"browser_download_url"[^,]*' \
     | sed 's/.*"\(https[^"]*\)".*/\1/' \
     | while IFS= read -r u; do
         if [ "$(basename "$u")" = "$ASSET_NAME" ]; then printf '%s\n' "$u"; fi
       done | head -n 1)"
-  [ -n "$ASSET_URL" ] || die "this release ($TAG) has no $ASSET_NAME - the copy may not build this platform"
+  [ -n "$ASSET_URL" ] || { release_error "this release ($TAG) has no $ASSET_NAME - the copy may not build this platform"; return 1; }
 }
 
 # ---- Linux: locate, download, verify, swap ------------------------------------
@@ -270,7 +373,7 @@ find_linux_target() {
       return 0
     fi
   done
-  if [ "$MODE" = "auto" ]; then
+  if [ "$MODE" = "auto" ] || [ "$MODE" = "launch" ]; then
     die "cannot locate the patched AppImage (no --dir, no marker). Run 'bash update-patcher.sh apply' once first."
   fi
   info "Where is your patched AppImage? Common spots:"
@@ -307,20 +410,31 @@ install_linux() {
     mv "$TARGET" "$BACKUP" || die "could not move the current AppImage aside"
     info "  old file kept as $(basename "$BACKUP")"
   fi
-  cp "$TMPD/$ASSET_NAME" "$TARGET" || die "could not place the new AppImage (the backup keeps the old one)"
-  chmod 755 "$TARGET" || die "could not set the executable bit"
+  if ! cp "$TMPD/$ASSET_NAME" "$TARGET"; then
+    [ -n "${BACKUP:-}" ] && [ -f "$BACKUP" ] && mv "$BACKUP" "$TARGET"
+    die "could not place the new AppImage (the old one was put back)"
+  fi
+  if ! chmod 755 "$TARGET"; then
+    rm -f "$TARGET"
+    [ -n "${BACKUP:-}" ] && [ -f "$BACKUP" ] && mv "$BACKUP" "$TARGET"
+    die "could not set the executable bit (the old one was put back)"
+  fi
   GOT="$(sha256_of "$TARGET")"
-  if [ "$GOT" != "$EXPECTED" ]; then die "the swapped file does not match the checksum - inspect $TARGET_DIR"; fi
+  if [ "$GOT" != "$EXPECTED" ]; then
+    rm -f "$TARGET"
+    [ -n "${BACKUP:-}" ] && [ -f "$BACKUP" ] && mv "$BACKUP" "$TARGET"
+    die "the swapped file does not match the checksum - the old one was put back"
+  fi
   # an ignore of an OLDER version carries forward; installing the ignored
   # version itself is what clears it
   OLD_IGN="$(marker_field ignored "$TARGET_DIR/$MARKER" || true)"
   if [ "$OLD_IGN" = "$TAG" ]; then OLD_IGN=""; fi
   if [ -n "$OLD_IGN" ]; then
-    printf '{"tag":"%s","asset":"%s","sha256":"%s","repo":"%s","target":"%s","installed_at":"%s","helper":"kit-22","ignored":"%s"}\n' \
+    printf '{"tag":"%s","asset":"%s","sha256":"%s","repo":"%s","target":"%s","installed_at":"%s","helper":"kit-28","ignored":"%s"}\n' \
       "$TAG" "$ASSET_NAME" "$GOT" "$REPO" "$TARGET" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$OLD_IGN" > "$TARGET_DIR/$MARKER" \
       || die "could not write the marker file"
   else
-    printf '{"tag":"%s","asset":"%s","sha256":"%s","repo":"%s","target":"%s","installed_at":"%s","helper":"kit-22"}\n' \
+    printf '{"tag":"%s","asset":"%s","sha256":"%s","repo":"%s","target":"%s","installed_at":"%s","helper":"kit-28"}\n' \
       "$TAG" "$ASSET_NAME" "$GOT" "$REPO" "$TARGET" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" > "$TARGET_DIR/$MARKER" \
       || die "could not write the marker file"
   fi
@@ -340,7 +454,7 @@ find_mac_target() {
   for a in "/Applications/Prism Launcher.app" "$HOME/Applications/Prism Launcher.app"; do
     if [ -d "$a" ]; then MAC_APP="$a"; return 0; fi
   done
-  if [ "$MODE" = "auto" ]; then
+  if [ "$MODE" = "auto" ] || [ "$MODE" = "launch" ]; then
     die "cannot find Prism Launcher.app. Run 'bash update-patcher.sh apply' once (it remembers)."
   fi
   printf 'path of the installed app (empty = /Applications/Prism Launcher.app): '
@@ -383,25 +497,27 @@ install_macos() {
   BACKUP="${MAC_APP%.app} (backup $(date '+%Y%m%d-%H%M%S')).app"
   mv "$MAC_APP" "$BACKUP" || { hdiutil detach "$VOL" >/dev/null 2>&1 || true; die "could not move the current app aside"; }
   if command -v ditto >/dev/null 2>&1; then
-    ditto "$SRC_APP" "$MAC_APP" || { hdiutil detach "$VOL" >/dev/null 2>&1 || true; die "copy failed (the old app is safe at $BACKUP)"; }
+    ditto "$SRC_APP" "$MAC_APP" || { rm -rf "$MAC_APP"; mv "$BACKUP" "$MAC_APP"; hdiutil detach "$VOL" >/dev/null 2>&1 || true; die "copy failed; the old app was put back"; }
   else
-    cp -R "$SRC_APP" "$MAC_APP" || { hdiutil detach "$VOL" >/dev/null 2>&1 || true; die "copy failed (the old app is safe at $BACKUP)"; }
+    cp -R "$SRC_APP" "$MAC_APP" || { rm -rf "$MAC_APP"; mv "$BACKUP" "$MAC_APP"; hdiutil detach "$VOL" >/dev/null 2>&1 || true; die "copy failed; the old app was put back"; }
   fi
   NEWVER="$(defaults read "$MAC_APP/Contents/Info" CFBundleShortVersionString 2>/dev/null || true)"
   hdiutil detach "$VOL" >/dev/null 2>&1 || { sleep 2; hdiutil detach "$VOL" >/dev/null 2>&1 || warn "the DMG volume may still be mounted (eject it by hand)"; }
   if [ "$NEWVER" != "$TAG" ]; then
-    die "the installed app reports version '$NEWVER', expected '$TAG' (the old app is safe at $BACKUP)"
+    rm -rf "$MAC_APP"
+    mv "$BACKUP" "$MAC_APP"
+    die "the installed app reports version '$NEWVER', expected '$TAG'; the old app was put back"
   fi
   # an ignore of an OLDER version carries forward; installing the ignored
   # version itself is what clears it
   OLD_IGN="$(marker_field ignored "$APP_DIR/$MARKER" || true)"
   if [ "$OLD_IGN" = "$TAG" ]; then OLD_IGN=""; fi
   if [ -n "$OLD_IGN" ]; then
-    printf '{"tag":"%s","asset":"%s","sha256":"%s","repo":"%s","target":"%s","installed_at":"%s","helper":"kit-22","ignored":"%s"}\n' \
+    printf '{"tag":"%s","asset":"%s","sha256":"%s","repo":"%s","target":"%s","installed_at":"%s","helper":"kit-28","ignored":"%s"}\n' \
       "$TAG" "$ASSET_NAME" "$GOT" "$REPO" "$MAC_APP" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$OLD_IGN" > "$APP_DIR/$MARKER" \
       || die "could not write the marker file"
   else
-    printf '{"tag":"%s","asset":"%s","sha256":"%s","repo":"%s","target":"%s","installed_at":"%s","helper":"kit-22"}\n' \
+    printf '{"tag":"%s","asset":"%s","sha256":"%s","repo":"%s","target":"%s","installed_at":"%s","helper":"kit-28"}\n' \
       "$TAG" "$ASSET_NAME" "$GOT" "$REPO" "$MAC_APP" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" > "$APP_DIR/$MARKER" \
       || die "could not write the marker file"
   fi
@@ -423,7 +539,10 @@ enable_check() {
   command -v systemctl >/dev/null 2>&1 || die "systemctl not found - the background check needs systemd"
   find_linux_target
   mkdir -p "$STABLE" || die "could not create $STABLE"
-  cp "$(cd "$(dirname "$0")" && pwd)/$(basename "$0")" "$STABLE/update-patcher.sh" || die "could not copy the script"
+  SRC="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+  if [ "$SRC" != "$STABLE/update-patcher.sh" ]; then
+    cp "$SRC" "$STABLE/update-patcher.sh" || die "could not copy the script"
+  fi
   chmod 755 "$STABLE/update-patcher.sh" 2>/dev/null || true
   mkdir -p "$HOME/.config/systemd/user" || die "could not create the systemd user dir"
   EXTRA=""
@@ -452,7 +571,7 @@ EOF
   info "Background check is on: a systemd user timer runs this script daily in"
   info "auto mode. On Linux the swap is safe even while the launcher runs - the"
   info "new version starts at the next launch. It stays silent about a version"
-  info "you chose to ignore. Everything it does lands in"
+  info "you chose to skip. Everything it does lands in"
   info "  $LOGFILE"
   info "Remove it anytime: bash update-patcher.sh disable-check"
 }
@@ -478,7 +597,7 @@ disable_check() {
 case "$MODE" in
 
   check)
-    get_release
+    get_release || exit 1
     if [ "$OS" = "Linux" ]; then
       find_linux_target
       MPATH="$(dirname "$TARGET")/$MARKER"
@@ -496,7 +615,7 @@ case "$MODE" in
     if [ -n "$INSTALLED" ] && [ "$(compare_tags "$INSTALLED" "$TAG")" != "-1" ]; then
       info "This install is up to date."
     elif [ "$(marker_field ignored "$MPATH" || true)" = "$TAG" ]; then
-      info "The update to $TAG is the one you chose to ignore -"
+      info "The update to $TAG is the one you chose to skip -"
       info "'apply --yes' installs it anyway."
     else
       info "An update is available - run: bash update-patcher.sh apply"
@@ -508,7 +627,7 @@ case "$MODE" in
     # update costs nothing), with three answers: update now, cancel, or
     # ignore this exact version. --yes skips the question and installs even
     # an ignored version.
-    get_release
+    get_release || exit 1
     if [ "$OS" = "Linux" ]; then
       find_linux_target
       MPATH="$(dirname "$TARGET")/$MARKER"
@@ -517,7 +636,7 @@ case "$MODE" in
       MPATH="$(dirname "$MAC_APP")/$MARKER"
     fi
     if [ -z "$YES" ] && [ "$(marker_field ignored "$MPATH" || true)" = "$TAG" ]; then
-      info "You chose to ignore $TAG, so the helper does not suggest it again."
+      info "You chose to skip $TAG, so the helper does not suggest it again."
       info "The next patched release will ask normally. To install this one anyway:"
       info "  bash update-patcher.sh apply --yes"
       info "Nothing was changed."
@@ -547,19 +666,91 @@ case "$MODE" in
           write_ignore "$MPATH"
           info "  $TAG will not be suggested again (a newer version still asks;"
           info "  'apply --yes' installs it anyway)."
-          add_log "update $TAG ignored (user choice)"
+          add_log "update $TAG skipped (user choice)"
         else
-          info "  nothing was changed."
+          info "  nothing was changed (there is no marker to remember the skip)."
         fi ;;
       *) info "cancelled; nothing changed." ;;
     esac
+    ;;
+
+  launch)
+    # Runs before Prism starts. A newer patched build asks with the three
+    # choices; anything else (no update, no network, a newer official
+    # install) just starts the current launcher. LAUNCH_AFTER makes the
+    # EXIT trap start Prism even when a chosen update fails partway (and
+    # makes die() put its message on the desktop).
+    LAUNCH_AFTER=1
+    if [ "$OS" = "Linux" ]; then
+      find_linux_target
+      MPATH="$(dirname "$TARGET")/$MARKER"
+    else
+      find_mac_target
+      MPATH="$(dirname "$MAC_APP")/$MARKER"
+    fi
+    if [ "$OS" = "Darwin" ] && pgrep -f "Prism Launcher.app/Contents/MacOS" >/dev/null 2>&1; then
+      exit 0
+    fi
+    if ! get_release; then
+      add_log "launch check skipped: could not read the latest release"
+      exit 0
+    fi
+    INSTALLED="$(marker_field tag "$MPATH" || true)"
+    MSHA="$(marker_field sha256 "$MPATH" || true)"
+    if [ "$OS" = "Linux" ]; then
+      CURSHA="$(sha256_of "$TARGET")"
+      INTACT="$([ "$CURSHA" = "$MSHA" ] && printf 'yes' || printf 'no')"
+    else
+      CURVER="$(defaults read "$MAC_APP/Contents/Info" CFBundleShortVersionString 2>/dev/null || true)"
+      INTACT="$([ "$CURVER" = "$INSTALLED" ] && printf 'yes' || printf 'no')"
+    fi
+    if [ "$INTACT" = "yes" ] && [ -n "$INSTALLED" ] && [ "$(compare_tags "$INSTALLED" "$TAG")" != "-1" ]; then
+      exit 0
+    fi
+    if [ "$INTACT" != "yes" ]; then
+      if [ "$OS" = "Darwin" ]; then
+        NATIVE="$CURVER"
+      elif command -v timeout >/dev/null 2>&1; then
+        NATIVE="$(timeout 8 "$TARGET" --version 2>/dev/null | grep -oE '[0-9]+(\.[0-9]+)*' | head -n 1 | cut -d. -f1-3 || true)"
+      else
+        NATIVE="$("$TARGET" --version 2>/dev/null | grep -oE '[0-9]+(\.[0-9]+)*' | head -n 1 | cut -d. -f1-3 || true)"
+      fi
+      if [ -n "$NATIVE" ] && [ "$(compare_tags "$NATIVE" "$TAG")" = "1" ]; then
+        add_log "launch: official $NATIVE is newer than $TAG; starting current"
+        exit 0
+      fi
+    fi
+    if [ "$(marker_field ignored "$MPATH" || true)" = "$TAG" ] && [ -z "$YES" ]; then
+      add_log "launch: $TAG skipped (user choice)"
+      exit 0
+    fi
+    info "Latest patched release: $TAG (installed: ${INSTALLED:-unknown})"
+    if [ -n "$YES" ]; then choice="update"; else choice="$(ask_choice "$TAG")"; fi
+    case "$choice" in
+      update)
+        if [ "$OS" = "Linux" ]; then install_linux; else install_macos; fi
+        ;;
+      ignore)
+        if [ -f "$MPATH" ]; then
+          write_ignore "$MPATH"
+          info "  $TAG will not be suggested again (a newer version still asks)."
+          add_log "launch: update $TAG skipped (user choice)"
+        else
+          info "  nothing was changed."
+        fi
+        ;;
+      *)
+        add_log "launch: update $TAG cancelled"
+        ;;
+    esac
+    exit 0
     ;;
 
   auto)
     # Non-interactive: silent when current, updates when it can, defers with
     # a notification when a swap must wait. Needs the marker from a first
     # manual run (or the --dir/--app flag).
-    get_release
+    get_release || exit 1
     if [ "$OS" = "Linux" ]; then
       find_linux_target
       MPATH="$(dirname "$TARGET")/$MARKER"
@@ -607,7 +798,7 @@ case "$MODE" in
     if [ "$(marker_field ignored "$MPATH" || true)" = "$TAG" ]; then
       # the user said no to exactly this version; the scheduled run stays
       # silent until a NEWER release asks
-      add_log "update $TAG skipped: it is the version you chose to ignore (apply --yes installs it anyway)"
+      add_log "update $TAG skipped: it is the version you chose to skip (apply --yes installs it anyway)"
       exit 0
     fi
     if [ "$OS" = "Darwin" ] && pgrep -f "Prism Launcher.app/Contents/MacOS" >/dev/null 2>&1; then
@@ -622,10 +813,12 @@ case "$MODE" in
 
   enable-check)  enable_check ;;
   disable-check) disable_check ;;
+  enable-launch) enable_launch ;;
+  disable-launch) disable_launch ;;
 
   status)
     info "Source repository:  $REPO"
-    get_release
+    get_release || exit 1
     if [ "$OS" = "Linux" ]; then
       find_linux_target
       MPATH="$(dirname "$TARGET")/$MARKER"
@@ -637,7 +830,7 @@ case "$MODE" in
     info "Latest release:     $TAG"
     if [ -n "$INSTALLED" ]; then info "Installed:          $INSTALLED (marker)"; else info "Installed:          unknown (no marker)"; fi
     IGN="$(marker_field ignored "$MPATH" || true)"
-    if [ -n "$IGN" ]; then info "Ignored version:    $IGN"; fi
+    if [ -n "$IGN" ]; then info "Skipped version:    $IGN"; fi
     if [ "$OS" = "Linux" ]; then
       ST="$(systemctl --user is-enabled prism-patch-update.timer 2>/dev/null || true)"
       info "Background timer:   ${ST:-not installed}"
@@ -648,6 +841,6 @@ case "$MODE" in
     ;;
 
   *)
-    die "unknown mode '$MODE'. Use: apply | auto | check | enable-check | disable-check | status"
+    die "unknown mode '$MODE'. Use: apply | launch | auto | check | enable-check | disable-check | enable-launch | disable-launch | status"
     ;;
 esac
