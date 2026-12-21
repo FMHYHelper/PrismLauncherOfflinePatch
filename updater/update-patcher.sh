@@ -436,11 +436,11 @@ install_linux() {
   OLD_IGN="$(marker_field ignored "$TARGET_DIR/$MARKER" || true)"
   if [ "$OLD_IGN" = "$TAG" ]; then OLD_IGN=""; fi
   if [ -n "$OLD_IGN" ]; then
-    printf '{"tag":"%s","asset":"%s","sha256":"%s","repo":"%s","target":"%s","installed_at":"%s","helper":"kit-29","ignored":"%s"}\n' \
+    printf '{"tag":"%s","asset":"%s","sha256":"%s","repo":"%s","target":"%s","installed_at":"%s","helper":"kit-32","ignored":"%s"}\n' \
       "$TAG" "$ASSET_NAME" "$GOT" "$REPO" "$TARGET" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$OLD_IGN" > "$TARGET_DIR/$MARKER" \
       || die "could not write the marker file"
   else
-    printf '{"tag":"%s","asset":"%s","sha256":"%s","repo":"%s","target":"%s","installed_at":"%s","helper":"kit-29"}\n' \
+    printf '{"tag":"%s","asset":"%s","sha256":"%s","repo":"%s","target":"%s","installed_at":"%s","helper":"kit-32"}\n' \
       "$TAG" "$ASSET_NAME" "$GOT" "$REPO" "$TARGET" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" > "$TARGET_DIR/$MARKER" \
       || die "could not write the marker file"
   fi
@@ -525,11 +525,11 @@ install_macos() {
   OLD_IGN="$(marker_field ignored "$APP_DIR/$MARKER" || true)"
   if [ "$OLD_IGN" = "$TAG" ]; then OLD_IGN=""; fi
   if [ -n "$OLD_IGN" ]; then
-    printf '{"tag":"%s","asset":"%s","sha256":"%s","repo":"%s","target":"%s","installed_at":"%s","helper":"kit-29","ignored":"%s"}\n' \
+    printf '{"tag":"%s","asset":"%s","sha256":"%s","repo":"%s","target":"%s","installed_at":"%s","helper":"kit-32","ignored":"%s"}\n' \
       "$TAG" "$ASSET_NAME" "$GOT" "$REPO" "$MAC_APP" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$OLD_IGN" > "$APP_DIR/$MARKER" \
       || die "could not write the marker file"
   else
-    printf '{"tag":"%s","asset":"%s","sha256":"%s","repo":"%s","target":"%s","installed_at":"%s","helper":"kit-29"}\n' \
+    printf '{"tag":"%s","asset":"%s","sha256":"%s","repo":"%s","target":"%s","installed_at":"%s","helper":"kit-32"}\n' \
       "$TAG" "$ASSET_NAME" "$GOT" "$REPO" "$MAC_APP" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" > "$APP_DIR/$MARKER" \
       || die "could not write the marker file"
   fi

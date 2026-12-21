@@ -35,11 +35,13 @@ To update now:
 
 To check for an update before Prism starts:
 
-- **Windows:** run `update-launch-enable.cmd` once. It creates a **Prism Launcher (patched)** shortcut on the Desktop and in the Start Menu. The shortcut checks for a newer build and, if one exists, asks **Update / Cancel / Skip this Update** with Update selected. `launch-prism.cmd` does the same check without creating a shortcut.
+- **Windows:** run `update-launch-enable.cmd` once. It retargets your existing Prism Launcher shortcuts so they run the check first, keeping their names, icons and arguments and saving the originals under `%LocalAppData%\PrismPatcher` for `update-launch-disable.cmd`; if no shortcut points at the install, it creates a **Prism Launcher (patched)** shortcut on the Desktop and in the Start Menu instead. The shortcut checks for a newer build and, if one exists, asks **Update / Cancel / Skip this Update** with Update selected. On a version jump that needs the official update first, Update opens Prism's official updater for that version and the next launch offers the patched build. Double-clicking `prismlauncher.exe` directly still skips the check. `launch-prism.cmd` does the same check without changing or creating a shortcut.
 - **Linux:** `bash update-patcher.sh enable-launch` adds a **Prism Launcher (patched)** entry to the application menu. `bash update-patcher.sh disable-launch` removes it.
 - **macOS:** run `bash update-patcher.sh launch` from a shortcut or an Automator app. `enable-launch` prints the command to use.
 
 **Update** installs the new build. **Cancel** leaves the current install alone; in the launch check, Prism then starts as usual. **Skip this Update** does the same and records that release, so the helper stays quiet about it until a newer one appears. `update-patcher.ps1 apply -Yes` on Windows, or `bash update-patcher.sh apply --yes` on Linux and macOS, installs without asking, even a release you skipped before.
+
+On a Windows version jump that needs the official update first, the launch check asks the same three choices. **Update** opens Prism's official updater for the new version without swapping the exe itself, **Cancel** starts the current version, and **Skip this Update** starts it and records the release. Once the official update has run, the next launch offers the patched build.
 
 A daily background check is available on Windows (`update-check-enable.cmd`) and Linux (`bash update-patcher.sh enable-check`). macOS does not have one yet, so there the helper runs only when you start it.
 

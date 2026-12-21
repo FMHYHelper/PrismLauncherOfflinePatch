@@ -237,21 +237,30 @@ folder. The first run asks where your Prism Launcher folder is; every later
 run compares versions and only acts when a newer patched build exists. It
 also knows the one Windows trap from the section above - a version jump
 needs the official update first (the folder's Qt runtime files move with
-it) - so on a jump it says so, waits, and re-applies the patch on its own
-once the official update has run. The wrappers:
+it). On a jump the launch check still asks: Update opens the folder's own
+`prismlauncher_updater.exe` for the offered version, and once that official
+update has run the next launch offers the patched build for the new line.
+`update-prism.cmd` and the background check never swap across a jump
+either; once the official update has run, the next check offers the patched
+build. The wrappers:
 
-- `update-launch-enable.cmd` - recommended: creates a **Prism Launcher
-  (patched)** shortcut on the Desktop and in the Start Menu. Opening it
-  checks the repository first. If a newer patched build exists it asks
-  **Update / Cancel / Skip this Update**, with Update focused. Update
-  downloads, verifies, backs the old file up, swaps the new one in, then
-  starts Prism. Cancel and Skip both start the current version; Skip also
-  records that exact version and does not ask again until a newer release
-  appears.
-- `launch-prism.cmd` - the same launch check without creating a shortcut.
-  Keep it next to `update-patcher.ps1` and double-click it. If it also sits
-  next to `prismlauncher.exe`, the helper finds the install before the
-  first manual run.
+- `update-launch-enable.cmd` - recommended: makes your existing Prism
+  Launcher shortcuts (Desktop, Start Menu, taskbar) run the launch check
+  first. It keeps each shortcut's name, icon and arguments, backs the
+  original `.lnk` files up under `%LocalAppData%\PrismPatcher`, and falls
+  back to creating **Prism Launcher (patched)** shortcuts on the Desktop
+  and in the Start Menu when no existing shortcut points at this install.
+  Opening your usual shortcut checks the repository first. If a newer
+  patched build exists it asks **Update / Cancel / Skip this Update**, with
+  Update focused. Update downloads, verifies, backs the old file up, swaps
+  the new one in, then starts Prism. Cancel and Skip both start the current
+  version; Skip also records that exact version and does not ask again
+  until a newer release appears. Double-clicking `prismlauncher.exe`
+  directly still skips the check.
+- `launch-prism.cmd` - the same launch check without changing or creating a
+  shortcut. Keep it next to `update-patcher.ps1` and double-click it. If it
+  also sits next to `prismlauncher.exe`, the helper finds the install
+  before the first manual run.
 - `update-prism.cmd` - update now, interactively, without starting Prism.
   When a new build is out, it asks with the same three choices: **Update**,
   **Cancel** (nothing happens until the next check), or **Skip this
@@ -262,7 +271,8 @@ once the official update has run. The wrappers:
   scheduled task; no admin rights). It updates silently when the launcher is
   closed and only notifies you when a swap has to wait for you.
 - `update-check-disable.cmd` - remove the background task again.
-- `update-launch-disable.cmd` - remove the launch shortcuts again.
+- `update-launch-disable.cmd` - put your original shortcuts back again (or
+  remove the fallback **Prism Launcher (patched)** shortcuts).
 - `update-patcher.ps1` - the engine; run from a terminal it also has
   `check` (report only), `status`, and `launch` modes.
 
@@ -297,10 +307,13 @@ clears a skip of that same version. `apply -Yes` (Windows) or `apply --yes`
 
 The helper keeps its own record next to the install (`.update-patcher.json`)
 and a log in your profile folder (`%LocalAppData%\PrismPatcher` on Windows,
-`~/.local/share/prism-patcher` elsewhere). Delete both and it forgets
-everything. If the official updater replaced the launcher in between, the
-helper notices, says so, and puts the newest patched build back on top -
-exactly the routine from the version-jump section above. Backups
+`~/.local/share/prism-patcher` elsewhere). On Windows that folder also holds
+the copy of the helper and the original shortcut backups used when the
+launch check is enabled; run `update-launch-disable.cmd` before deleting it,
+so your shortcuts point at Prism again. Delete the marker and the folder to
+forget everything else. If the official updater replaced the launcher in
+between, the helper notices, says so, and puts the newest patched build back
+on top - exactly the routine from the version-jump section above. Backups
 (`*.bak-...`) accumulate next to the install; delete old ones by hand.
 
 ---

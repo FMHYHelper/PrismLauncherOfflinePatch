@@ -24,7 +24,15 @@
 #   11. launch with no way to ask must also cancel safely and start
 #       nothing (the launch shortcut must never update without consent),
 #   12. launch -Yes / --yes installs the update and leaves the new marker,
-#       proving the shortcut's update path uses the same verified swap.
+#       proving the shortcut's update path uses the same verified swap,
+#   13. on Windows, a version jump (the fake install claims the previous
+#       major line, like 11.0.0) must reach the update prompt instead of
+#       being skipped silently, and must not swap across lines,
+#   14. on Windows, -Yes on that jump hands off to the official updater,
+#       and a missing updater fails safely, without swapping the exe itself,
+#   15. on Windows, enable-launch retargets an existing shortcut in place,
+#       keeps its arguments and backup, a second enable refreshes it, and
+#       disable-launch restores the original backup.
 #
 # A red self-test keeps the release from publishing (the publish job waits
 # on this one). Exit code 0 = all checks passed.
@@ -44,6 +52,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $script:failures = 0
 $script:pass = 0
+$script:lastHelperOut = @()
 function Check([string]$name, [bool]$ok) {
     if ($ok) { Write-Output ("PASS  " + $name); $script:pass++ }
     else     { Write-Output ("FAIL  " + $name); $script:failures++ }
@@ -62,6 +71,13 @@ function Show-MacApps([string]$When) {
 
 $root = Join-Path ([IO.Path]::GetTempPath()) ("prism-selftest-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
 New-Item -ItemType Directory -Force -Path $root | Out-Null
+if ($Platform -eq 'windows') {
+    # Keep the helper's stable folder (settings, log, shortcut backups) and
+    # scheduled task target inside the sandbox instead of the runner profile.
+    $isolatedLocal = Join-Path $root 'localappdata'
+    New-Item -ItemType Directory -Force -Path $isolatedLocal | Out-Null
+    $env:LOCALAPPDATA = $isolatedLocal
+}
 
 try {
     # ---- 1. stage the helper as publish.ps1 would -------------------------
@@ -182,6 +198,7 @@ try {
         }
         finally { $ErrorActionPreference = $prevEap }
         $code = $LASTEXITCODE
+        $script:lastHelperOut = @($out | ForEach-Object { ($_ | Out-String).TrimEnd() })
         foreach ($l in @($out)) { Write-Host ("    helper| " + ($l | Out-String).TrimEnd()) }
         return $code
     }
@@ -446,6 +463,147 @@ try {
         Show-MacApps 'stage 12'
         $backups = @(Get-ChildItem (Join-Path $root 'apps') -Directory | Where-Object { $_.Name.StartsWith('Prism Launcher (backup ') })
         Check "launch made the third backup" ($backups.Count -eq 3)
+    }
+
+    # ---- 13. Windows version jump asks, never swaps across lines -------------
+    # An older install (for example 11.0.0) has a marker and exe on an older
+    # major.minor line. The launch check must prompt instead of silently
+    # skipping; in CI it answers cancel, so nothing changes and no backup is
+    # made. The marker claims the matching exe hash so the test needs only
+    # the just-built artifact, not an older Prism download.
+    if ($Platform -eq 'windows') {
+        $tagParts = $Tag -split '\.'
+        $tagMajor = [int]$tagParts[0]
+        $tagMinor = 0
+        if ($tagParts.Count -gt 1) { $tagMinor = [int]$tagParts[1] }
+        if ($tagMajor -gt 1) { $jumpTag = "$($tagMajor - 1).0.0" }
+        elseif ($tagMinor -gt 0) { $jumpTag = "$tagMajor.$($tagMinor - 1).0" }
+        else { $jumpTag = '0.0.1' }
+        [IO.File]::WriteAllText($mp,
+            ('{"tag":"' + $jumpTag + '","asset":"' + $assetName + '","sha256":"' + $assetSha +
+             '","repo":"' + $Repo + '","installed_at":"now","helper":"selftest"}'),
+            (New-Object System.Text.UTF8Encoding($false)))
+        $rc11 = Invoke-Helper 'launch' '' -NoStart
+        Check "launch on a Windows version jump exits 0" ($rc11 -eq 0)
+        $out11 = ($script:lastHelperOut -join "`n")
+        Check "launch on a Windows version jump reaches the update prompt" (
+            ($out11 -match 'official updater') -and ($out11 -match [regex]::Escape($Tag)))
+        $markerNow = Get-Content $mp -Raw
+        Check "launch on a Windows version jump did not swap" ($markerNow -match ('"tag":"' + [regex]::Escape($jumpTag) + '"'))
+        Check "launch on a Windows version jump kept the exe" ((Get-Sha (Join-Path $root 'install/prismlauncher.exe')) -eq $assetSha)
+        $backups = @(Get-ChildItem (Join-Path $root 'install') -Filter 'prismlauncher.exe.bak-*')
+        Check "launch on a Windows version jump made no backup" ($backups.Count -eq 3)
+
+        # ---- 14. -Yes on the jump hands off to the official updater ----------
+        # No updater exists in the fake install yet: -Yes must fail safely,
+        # changing nothing and still starting the current version.
+        $rc12b = Invoke-Helper 'launch' '' -Yes -NoStart
+        Check "launch -Yes on a jump without an updater exits 0" ($rc12b -eq 0)
+        $out12b = ($script:lastHelperOut -join "`n")
+        Check "launch -Yes on a jump without an updater reports it" ($out12b -match 'official updater could not be started')
+        $markerNow = Get-Content $mp -Raw
+        Check "launch -Yes without an updater did not swap" ($markerNow -match ('"tag":"' + [regex]::Escape($jumpTag) + '"'))
+        $backups = @(Get-ChildItem (Join-Path $root 'install') -Filter 'prismlauncher.exe.bak-*')
+        Check "launch -Yes without an updater made no backup" ($backups.Count -eq 3)
+
+        $whereExe = Join-Path $env:SystemRoot 'System32\where.exe'
+        if (Test-Path -LiteralPath $whereExe) {
+            $fakeUpdater = Join-Path $root 'install/prismlauncher_updater.exe'
+            Copy-Item -LiteralPath $whereExe -Destination $fakeUpdater -Force
+            $rc12 = Invoke-Helper 'launch' '' -Yes -NoStart
+            Check "launch -Yes on a version jump exits 0" ($rc12 -eq 0)
+            $out12 = ($script:lastHelperOut -join "`n")
+            Check "launch -Yes on a version jump opened the official updater" ($out12 -match "opened Prism's official updater")
+            $logPath = Join-Path $env:LOCALAPPDATA 'PrismPatcher/update-check.log'
+            $logText = if (Test-Path -LiteralPath $logPath) { Get-Content -LiteralPath $logPath -Raw } else { '' }
+            Check "launch -Yes passed --install-version $Tag to the official updater" (
+                $logText -match ('official updater \(--install-version ' + [regex]::Escape($Tag) + '\)'))
+            $markerNow = Get-Content $mp -Raw
+            Check "launch -Yes on a version jump did not swap" ($markerNow -match ('"tag":"' + [regex]::Escape($jumpTag) + '"'))
+            $backups = @(Get-ChildItem (Join-Path $root 'install') -Filter 'prismlauncher.exe.bak-*')
+            Check "launch -Yes on a version jump made no backup" ($backups.Count -eq 3)
+            # Let the mock updater exit before the sandbox is cleaned up.
+            Start-Sleep -Milliseconds 500
+        }
+        else {
+            Write-Output "SKIP launch -Yes official updater handoff (where.exe not available to stage a mock)"
+        }
+
+        # ---- 15. enable-launch retargets an existing shortcut in place ------
+        $desk = [Environment]::GetFolderPath('Desktop')
+        $startMenu = [Environment]::GetFolderPath('StartMenu')
+        foreach ($d in @($desk, $startMenu)) {
+            if ($d -and -not (Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Force -Path $d | Out-Null }
+        }
+        $testDir = $null
+        if ($startMenu -and (Test-Path -LiteralPath $startMenu)) { $testDir = $startMenu }
+        elseif ($desk -and (Test-Path -LiteralPath $desk)) { $testDir = $desk }
+        if ($testDir) {
+            $testLnk = Join-Path $testDir ("Prism Launcher Selftest " + [guid]::NewGuid().ToString('N').Substring(0, 6) + ".lnk")
+            $instExe = Join-Path $root 'install/prismlauncher.exe'
+            $origArgs = '--width 900 --title "Prism test"'
+            $ws = New-Object -ComObject WScript.Shell
+            $orig = $ws.CreateShortcut($testLnk)
+            $orig.TargetPath = $instExe
+            $orig.Arguments = $origArgs
+            $orig.WorkingDirectory = (Join-Path $root 'install')
+            $orig.Description = 'Prism Launcher selftest original'
+            $orig.Save()
+            try {
+                $rc13 = Invoke-Helper 'enable-launch' ''
+                Check "enable-launch exits 0" ($rc13 -eq 0)
+                $got = $ws.CreateShortcut($testLnk)
+                $tLeaf = [IO.Path]::GetFileName([string]$got.TargetPath).ToLowerInvariant()
+                $gotArgs = [string]$got.Arguments
+                Check "existing shortcut retargeted to the hidden launch check" (
+                    ($tLeaf -eq 'powershell.exe') -and ($gotArgs -match 'update-patcher\.ps1"?\s+launch\b'))
+                Check "retargeted shortcut keeps its original arguments" (
+                    ($gotArgs -match ' -PrismArgs ') -and ($gotArgs -match '--width 900'))
+                $backupDir = Join-Path $env:LOCALAPPDATA 'PrismPatcher/shortcut-backups'
+                Check "original shortcut backed up" (
+                    @(Get-ChildItem -LiteralPath $backupDir -Filter '*.lnk' -ErrorAction SilentlyContinue).Count -ge 1)
+
+                $rc13b = Invoke-Helper 'enable-launch' ''
+                Check "second enable-launch exits 0" ($rc13b -eq 0)
+                $got2 = $ws.CreateShortcut($testLnk)
+                Check "second enable-launch keeps it retargeted" (
+                    ([IO.Path]::GetFileName([string]$got2.TargetPath).ToLowerInvariant() -eq 'powershell.exe') -and
+                    ([string]$got2.Arguments -match ' -PrismArgs '))
+                Check "second enable-launch keeps one backup" (
+                    @(Get-ChildItem -LiteralPath $backupDir -Filter '*.lnk' -ErrorAction SilentlyContinue).Count -eq 1)
+
+                $rc14 = Invoke-Helper 'disable-launch' ''
+                Check "disable-launch exits 0" ($rc14 -eq 0)
+                $restored = $ws.CreateShortcut($testLnk)
+                $rTarget = [IO.Path]::GetFullPath([string]$restored.TargetPath)
+                Check "original shortcut restored" ($rTarget -ieq [IO.Path]::GetFullPath($instExe))
+                Check "original shortcut arguments restored" ([string]$restored.Arguments -ceq $origArgs)
+                Check "retarget backup removed" (
+                    @(Get-ChildItem -LiteralPath $backupDir -Filter '*.lnk' -ErrorAction SilentlyContinue).Count -eq 0)
+
+                # Retarget it once more, delete the .lnk backup by hand, and
+                # prove disable-launch can rebuild the original from the
+                # details recorded in shortcuts.json.
+                $rc14b = Invoke-Helper 'enable-launch' ''
+                Check "third enable-launch exits 0" ($rc14b -eq 0)
+                $newBackup = @(Get-ChildItem -LiteralPath $backupDir -Filter '*.lnk' -ErrorAction SilentlyContinue)
+                Check "re-enable backed the shortcut up again" ($newBackup.Count -eq 1)
+                if ($newBackup.Count -ge 1) { Remove-Item -LiteralPath $newBackup[0].FullName -Force -ErrorAction SilentlyContinue }
+                $rc14c = Invoke-Helper 'disable-launch' ''
+                Check "disable-launch without a backup exits 0" ($rc14c -eq 0)
+                $rebuilt = $ws.CreateShortcut($testLnk)
+                Check "shortcut rebuilt from recorded details" (
+                    ([IO.Path]::GetFullPath([string]$rebuilt.TargetPath) -ieq [IO.Path]::GetFullPath($instExe)) -and
+                    ([string]$rebuilt.Arguments -ceq $origArgs) -and
+                    ([string]$rebuilt.Description -ceq 'Prism Launcher selftest original'))
+            }
+            finally {
+                if (Test-Path -LiteralPath $testLnk) { Remove-Item -LiteralPath $testLnk -Force -ErrorAction SilentlyContinue }
+            }
+        }
+        else {
+            Write-Output "SKIP enable-launch shortcut test (no Desktop or Start Menu folder)"
+        }
     }
 
     Write-Output ""

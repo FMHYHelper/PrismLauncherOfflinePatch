@@ -20,9 +20,10 @@
 #   check          report only: installed version vs. latest release
 #   enable-check   set up the optional daily background check (Task Scheduler)
 #   disable-check  remove the background task again
-#   enable-launch  create the "Prism Launcher (patched)" shortcuts that run
-#                  the launch check before Prism starts
-#   disable-launch remove those shortcuts again
+#   enable-launch  retarget the existing Prism Launcher shortcuts so they run
+#                  the launch check before Prism starts; if none exist, create
+#                  the "Prism Launcher (patched)" shortcuts instead
+#   disable-launch restore the original shortcuts (and remove fallbacks)
 #   status         show what is installed and what the background task is
 #
 # The source repository is baked in per release (the repo the asset came
@@ -34,6 +35,8 @@
 #                           ignored field records a version the user chose
 #                           to skip (a newer release asks again)
 #   *.bak-<timestamp>[-N] - backups; they accumulate, delete old ones by hand
+#   shortcuts.json        - Windows enable-launch: which shortcuts were
+#                           retargeted; originals live in shortcut-backups/
 #
 # Runs on Windows PowerShell 5.1 and pwsh.
 
@@ -43,6 +46,7 @@ param(
     [string]$Repo = '{{SOURCE_REPO}}',
     [string]$Dir = '',
     [string]$SourceDir = '',
+    [string]$PrismArgs = '',
     [switch]$Yes,
     [switch]$NoStart,
     [Parameter(ValueFromRemainingArguments = $true)]
@@ -57,6 +61,8 @@ $AssetName     = 'PrismLauncher.exe'
 $TaskName      = 'PrismLauncher Patch Updater'
 $StableDir     = Join-Path $env:LOCALAPPDATA 'PrismPatcher'
 $BkLog         = Join-Path $StableDir 'update-check.log'
+$ShortcutBackupDir = Join-Path $StableDir 'shortcut-backups'
+$ShortcutManifest  = Join-Path $StableDir 'shortcuts.json'
 
 # ---------------------------------------------------------------- helpers ----
 
@@ -203,16 +209,55 @@ function Show-ErrorBox([string]$Title, [string]$Message) {
     catch { Warn $Message }
 }
 
-function Start-Prism([string]$DirPath, [string[]]$Arguments) {
+function ConvertTo-QuotedArgument([string]$Value) {
+    # Quote one string the way Windows command lines expect, so a shortcut
+    # argument containing spaces or quotes reaches the helper as one value.
+    if ($Value -eq '') { return '""' }
+    if ($Value -notmatch '[\s"]') { return $Value }
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append('"')
+    $bs = 0
+    foreach ($ch in $Value.ToCharArray()) {
+        if ($ch -eq '\') { $bs++; continue }
+        if ($ch -eq '"') {
+            [void]$sb.Append('\' * (($bs * 2) + 1))
+            [void]$sb.Append('"')
+            $bs = 0
+            continue
+        }
+        if ($bs -gt 0) { [void]$sb.Append('\' * $bs); $bs = 0 }
+        [void]$sb.Append($ch)
+    }
+    if ($bs -gt 0) { [void]$sb.Append('\' * ($bs * 2)) }
+    [void]$sb.Append('"')
+    return $sb.ToString()
+}
+
+function Start-Prism([string]$DirPath, [string]$Arguments) {
     # Starts the launcher from its own folder. The launch check runs before
     # this, so the file on disk is the newest one the user agreed to.
     $exePath = Join-Path $DirPath $InstalledName
-    if ($Arguments -and $Arguments.Count -gt 0) {
+    if (-not [string]::IsNullOrEmpty($Arguments)) {
         Start-Process -FilePath $exePath -WorkingDirectory $DirPath -ArgumentList $Arguments
     }
     else {
         Start-Process -FilePath $exePath -WorkingDirectory $DirPath
     }
+}
+
+function Start-OfficialUpdater([string]$DirPath, [string]$Tag) {
+    # A Windows version jump cannot be done by swapping only the exe: the
+    # Qt runtime files have to move first, and Prism's official updater owns
+    # them. Hand the jump off to that updater with the matching tag (both
+    # the 11.0.0 and newer updaters know --install-version); the patched exe
+    # is offered again on the next launch.
+    $updater = Join-Path $DirPath 'prismlauncher_updater.exe'
+    if (-not (Test-Path -LiteralPath $updater)) {
+        Die ("prismlauncher_updater.exe was not found in " + $DirPath)
+    }
+    $argLine = '--install-version ' + (ConvertTo-QuotedArgument $Tag)
+    Start-Process -FilePath $updater -WorkingDirectory $DirPath -ArgumentList $argLine
+    Add-Log ("launch: " + $Tag + " version jump - opened Prism's official updater (" + $argLine + ")")
 }
 
 function Test-LauncherRunning {
@@ -238,7 +283,12 @@ function Get-UpdateChoice([string]$Title, [string]$Message, [switch]$DialogOnly)
         Add-Type -AssemblyName System.Drawing
         $form = New-Object System.Windows.Forms.Form
         $form.Text = $Title
-        $form.ClientSize = New-Object System.Drawing.Size(430, 124)
+        $lines = [int][Math]::Ceiling(([double]$Message.Length) / 55.0)
+        if ($lines -lt 2) { $lines = 2 }
+        $labelHeight = $lines * 18
+        if ($labelHeight -lt 56) { $labelHeight = 56 }
+        $buttonTop = 12 + $labelHeight + 14
+        $form.ClientSize = New-Object System.Drawing.Size(430, ($buttonTop + 42))
         $form.StartPosition = 'CenterScreen'
         $form.FormBorderStyle = 'FixedDialog'
         $form.MaximizeBox = $false
@@ -246,23 +296,23 @@ function Get-UpdateChoice([string]$Title, [string]$Message, [switch]$DialogOnly)
         $label = New-Object System.Windows.Forms.Label
         $label.Text = $Message
         $label.Location = New-Object System.Drawing.Point(12, 12)
-        $label.Size = New-Object System.Drawing.Size(406, 56)
+        $label.Size = New-Object System.Drawing.Size(406, $labelHeight)
         $form.Controls.Add($label)
         $bUpdate = New-Object System.Windows.Forms.Button
         $bUpdate.Text = 'Update'
-        $bUpdate.Location = New-Object System.Drawing.Point(12, 82)
+        $bUpdate.Location = New-Object System.Drawing.Point(12, $buttonTop)
         $bUpdate.Size = New-Object System.Drawing.Size(132, 30)
         $bUpdate.DialogResult = [System.Windows.Forms.DialogResult]::Yes
         $form.Controls.Add($bUpdate)
         $bCancel = New-Object System.Windows.Forms.Button
         $bCancel.Text = 'Cancel'
-        $bCancel.Location = New-Object System.Drawing.Point(150, 82)
+        $bCancel.Location = New-Object System.Drawing.Point(150, $buttonTop)
         $bCancel.Size = New-Object System.Drawing.Size(132, 30)
         $bCancel.DialogResult = [System.Windows.Forms.DialogResult]::No
         $form.Controls.Add($bCancel)
         $bIgnore = New-Object System.Windows.Forms.Button
         $bIgnore.Text = 'Skip this Update'
-        $bIgnore.Location = New-Object System.Drawing.Point(288, 82)
+        $bIgnore.Location = New-Object System.Drawing.Point(288, $buttonTop)
         $bIgnore.Size = New-Object System.Drawing.Size(130, 30)
         # DialogResult.Ignore is the Skip answer; Cancel stays free for the
         # window's close button, which means "start the current version".
@@ -307,7 +357,7 @@ function Write-Marker([string]$DirPath, [hashtable]$M) {
 function Add-IgnoreMarker([string]$DirPath, [string]$IgnoredTag) {
     # Records "the user chose to skip this exact version" on the marker,
     # keeping every field it already carries.
-    $rec = @{ helper = 'kit-29' }
+    $rec = @{ helper = 'kit-32' }
     $m = Read-Marker $DirPath
     if ($m) {
         foreach ($p in $m.PSObject.Properties) { $rec[$p.Name] = $p.Value }
@@ -418,6 +468,9 @@ function Resolve-Action([hashtable]$Release, $st, [string]$DirPath) {
     #                         must move with the exe, and only the official
     #                         update rights them - so the official update goes
     #                         first, then this helper re-applies the patch.
+    #                         The launch check offers Update (opens the local
+    #                         official updater) / Cancel / Skip; apply and auto
+    #                         wait without swapping.
     #   update              - safe to fetch and swap
     $newest = $Release.tag
     if ($st.intact -and $st.tag -and ((Compare-PrismTags $st.tag $newest) -ge 0)) { return 'current' }
@@ -534,7 +587,7 @@ function Invoke-Update([hashtable]$Release, [string]$DirPath, [bool]$NonInteract
             sha256       = $placed
             repo         = $Repo
             installed_at = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
-            helper       = 'kit-29'
+            helper       = 'kit-32'
         }
         # an ignore of an OLDER version carries forward; installing the
         # ignored version itself is what clears it
@@ -607,7 +660,16 @@ function Get-TaskState {
 
 # ------------------------------------------------------------ launch check ----
 
-function Get-LaunchShortcutPaths {
+function Get-PowerShellExe {
+    $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    if (Test-Path -LiteralPath $ps) { return $ps }
+    return (Get-Command powershell.exe -ErrorAction Stop).Source
+}
+
+function Get-LegacyLaunchShortcutPaths {
+    # The separate "Prism Launcher (patched)" shortcuts made by older
+    # helpers; still the fallback when there is no existing shortcut to
+    # retarget.
     $paths = New-Object System.Collections.Generic.List[string]
     $desktop = [Environment]::GetFolderPath('Desktop')
     if ($desktop) { $paths.Add((Join-Path $desktop 'Prism Launcher (patched).lnk')) }
@@ -616,10 +678,164 @@ function Get-LaunchShortcutPaths {
     return @($paths | Select-Object -Unique)
 }
 
+function Get-ShortcutSearchRoots {
+    $roots = New-Object System.Collections.Generic.List[string]
+    $candidates = @()
+    foreach ($name in @('Desktop', 'StartMenu')) {
+        try {
+            $p = [Environment]::GetFolderPath($name)
+            if ($p) { $candidates += $p }
+        } catch { }
+    }
+    if ($env:APPDATA) {
+        $candidates += (Join-Path $env:APPDATA 'Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar')
+    }
+    foreach ($p in $candidates) {
+        if (-not $p) { continue }
+        if (-not (Test-Path -LiteralPath $p)) { continue }
+        try { $full = [IO.Path]::GetFullPath($p) } catch { continue }
+        $seen = $false
+        foreach ($r in $roots) { if ($r -ieq $full) { $seen = $true; break } }
+        if (-not $seen) { $roots.Add($full) }
+    }
+    return @($roots)
+}
+
+function Find-PrismShortcutPaths([string]$ExeFullPath) {
+    # Existing per-user .lnk files that launch this install's exe directly.
+    $found = New-Object System.Collections.Generic.List[string]
+    foreach ($root in (Get-ShortcutSearchRoots)) {
+        $files = @()
+        try { $files = @(Get-ChildItem -LiteralPath $root -Filter '*.lnk' -File -Recurse -ErrorAction SilentlyContinue) } catch { continue }
+        if ($files.Count -eq 0) { continue }
+        $shell = New-Object -ComObject WScript.Shell
+        foreach ($f in $files) {
+            try {
+                $sc = $shell.CreateShortcut($f.FullName)
+                $target = [string]$sc.TargetPath
+                if (-not $target) { continue }
+                $target = [Environment]::ExpandEnvironmentVariables($target)
+                $targetFull = [IO.Path]::GetFullPath($target)
+                if ($targetFull -ieq $ExeFullPath) { $found.Add($f.FullName) }
+            } catch { }
+        }
+    }
+    return @($found)
+}
+
+function Test-ShortcutUsesHelper([string]$Path) {
+    try {
+        $shell = New-Object -ComObject WScript.Shell
+        $sc = $shell.CreateShortcut($Path)
+        $leaf = [IO.Path]::GetFileName([string]$sc.TargetPath).ToLowerInvariant()
+        if ($leaf -ne 'powershell.exe' -and $leaf -ne 'pwsh.exe') { return $false }
+        return ([string]$sc.Arguments -match 'update-patcher\.ps1"?\s+launch\b')
+    } catch { return $false }
+}
+
+function Save-HelperShortcut([string]$Path, [string]$DirPath, [string]$PsPath, [string]$ArgLine, [string]$ExePath, [string]$IconLocation = '') {
+    $shell = New-Object -ComObject WScript.Shell
+    $sc = $shell.CreateShortcut($Path)
+    $sc.TargetPath = $PsPath
+    $sc.Arguments = $ArgLine
+    $sc.WorkingDirectory = $DirPath
+    if ($IconLocation) { $sc.IconLocation = $IconLocation } else { $sc.IconLocation = ($ExePath + ',0') }
+    $sc.Save()
+}
+
+function Restore-ShortcutFromEntry($Entry, [string]$Path) {
+    # Used only when the original .lnk backup is gone: rebuild the shortcut
+    # from the details recorded before it was retargeted.
+    $target = [string]$Entry.target
+    if (-not $target) { throw "no backup and no original target are recorded" }
+    $shell = New-Object -ComObject WScript.Shell
+    $sc = $shell.CreateShortcut($Path)
+    $sc.TargetPath = $target
+    $sc.Arguments = [string]$Entry.args
+    if ($Entry.workdir) { $sc.WorkingDirectory = [string]$Entry.workdir }
+    if ($Entry.icon) { $sc.IconLocation = [string]$Entry.icon }
+    if ($Entry.desc) { $sc.Description = [string]$Entry.desc }
+    $sc.Save()
+}
+
+function Read-ShortcutManifest {
+    if (-not (Test-Path -LiteralPath $ShortcutManifest)) { return @() }
+    try {
+        $raw = Get-Content -LiteralPath $ShortcutManifest -Raw
+        if ([string]::IsNullOrWhiteSpace($raw)) { throw "the file is empty" }
+        $parsed = $raw | ConvertFrom-Json
+        if ($null -eq $parsed -or $null -eq $parsed.PSObject.Properties['entries'] -or $null -eq $parsed.entries) {
+            throw "it has no entries list"
+        }
+        $list = New-Object System.Collections.Generic.List[object]
+        foreach ($e in @($parsed.entries)) {
+            if ($null -eq $e) { continue }
+            if (-not $e.path) { continue }
+            [void]$list.Add(@{
+                path    = [string]$e.path
+                backup  = [string]$e.backup
+                args    = [string]$e.args
+                target  = [string]$e.target
+                workdir = [string]$e.workdir
+                icon    = [string]$e.icon
+                desc    = [string]$e.desc
+            })
+        }
+        return $list.ToArray()
+    } catch {
+        Die ($ShortcutManifest + " could not be read (" + $_.Exception.Message + "). Rename or remove that file, then run this command again; shortcut backups stay in " + $ShortcutBackupDir + ".")
+    }
+}
+
+function Write-ShortcutManifest($Entries) {
+    if (-not (Test-Path -LiteralPath $StableDir)) { New-Item -ItemType Directory -Force -Path $StableDir | Out-Null }
+    $items = @()
+    foreach ($e in $Entries) {
+        if ($null -eq $e) { continue }
+        $items += @{
+            path    = [string]$e.path
+            backup  = [string]$e.backup
+            args    = [string]$e.args
+            target  = [string]$e.target
+            workdir = [string]$e.workdir
+            icon    = [string]$e.icon
+            desc    = [string]$e.desc
+        }
+    }
+    if ($items.Count -eq 0) {
+        if (Test-Path -LiteralPath $ShortcutManifest) {
+            Remove-Item -LiteralPath $ShortcutManifest -Force -ErrorAction SilentlyContinue
+        }
+        return
+    }
+    $obj = @{ entries = $items }
+    $json = ConvertTo-Json -InputObject $obj -Depth 4
+    $tmp = $ShortcutManifest + '.tmp-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
+    try {
+        [IO.File]::WriteAllText($tmp, $json + "`n", (New-Object System.Text.UTF8Encoding($false)))
+        if (Test-Path -LiteralPath $ShortcutManifest) {
+            [IO.File]::Replace($tmp, $ShortcutManifest, [NullString]::Value)
+        }
+        else {
+            Move-Item -LiteralPath $tmp -Destination $ShortcutManifest -Force
+        }
+    }
+    finally {
+        if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+function New-ShortcutBackupPath {
+    if (-not (Test-Path -LiteralPath $ShortcutBackupDir)) { New-Item -ItemType Directory -Force -Path $ShortcutBackupDir | Out-Null }
+    return (Join-Path $ShortcutBackupDir ('shortcut-' + [guid]::NewGuid().ToString('N').Substring(0, 12) + '.lnk'))
+}
+
 function Enable-Launch {
-    # Creates a shortcut that runs the launch check in a hidden PowerShell,
-    # then starts Prism. The helper copy in the stable folder keeps the
-    # shortcut working after the download folder is deleted.
+    # Retargets each existing shortcut that points at this install's exe so
+    # it runs the hidden launch check first; keeps the shortcut's name,
+    # icon and original arguments and stores a copy of the original .lnk
+    # for disable-launch. If no such shortcut exists, creates the separate
+    # "Prism Launcher (patched)" fallback shortcuts instead.
     if ($env:OS -ne 'Windows_NT') {
         Info "The launch shortcut is a Windows feature; on Linux or macOS run:"
         Info "  update-patcher.sh launch"
@@ -630,36 +846,168 @@ function Enable-Launch {
     $stableScript = Join-Path $StableDir 'update-patcher.ps1'
     $srcPath = [IO.Path]::GetFullPath($PSCommandPath)
     $dstPath = [IO.Path]::GetFullPath($stableScript)
-    if ($srcPath -ne $dstPath) {
+    if ($srcPath -ine $dstPath) {
         Copy-Item -LiteralPath $srcPath -Destination $stableScript -Force
     }
 
-    $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    if (-not (Test-Path -LiteralPath $ps)) {
-        $ps = (Get-Command powershell.exe -ErrorAction Stop).Source
-    }
+    $ps = Get-PowerShellExe
     $exePath = Join-Path $dir $InstalledName
-    $arguments = '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $stableScript +
-                 '" launch -Dir "' + $dir + '"'
-    $shell = New-Object -ComObject WScript.Shell
-    $made = 0
-    foreach ($lnk in (Get-LaunchShortcutPaths)) {
-        $parent = Split-Path -Parent $lnk
-        if (-not (Test-Path -LiteralPath $parent)) { continue }
-        $sc = $shell.CreateShortcut($lnk)
-        $sc.TargetPath = $ps
-        $sc.Arguments = $arguments
-        $sc.WorkingDirectory = $dir
-        $sc.IconLocation = ($exePath + ',0')
-        $sc.Description = 'Prism Launcher (patched) - checks for a newer patched build before it starts'
-        $sc.Save()
-        Info ("  shortcut: " + $lnk)
-        $made++
+    $exeFull = [IO.Path]::GetFullPath($exePath)
+    $baseArgLine = '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File ' +
+                   (ConvertTo-QuotedArgument $stableScript) +
+                   ' launch -Dir ' + (ConvertTo-QuotedArgument $dir)
+
+    $manifest = New-Object System.Collections.Generic.List[object]
+    $byPath = @{}
+    $linked = 0
+    # Refresh shortcuts this helper already retargeted earlier.
+    foreach ($e in (Read-ShortcutManifest)) {
+        $lnk = [string]$e.path
+        if (-not (Test-Path -LiteralPath $lnk)) {
+            if ($e.backup -and (Test-Path -LiteralPath $e.backup)) {
+                try { Remove-Item -LiteralPath $e.backup -Force -ErrorAction SilentlyContinue } catch { }
+            }
+            continue
+        }
+        if (Test-ShortcutUsesHelper $lnk) {
+            $argLine = $baseArgLine
+            if ($e.args) { $argLine = $argLine + ' -PrismArgs ' + (ConvertTo-QuotedArgument ([string]$e.args)) }
+            try {
+                Save-HelperShortcut $lnk $dir $ps $argLine $exePath ([string]$e.icon)
+            } catch {
+                Warn ("could not refresh shortcut " + $lnk + ": " + $_.Exception.Message)
+            }
+            $linked++
+            [void]$manifest.Add($e)
+            $byPath[([IO.Path]::GetFullPath($lnk)).ToLowerInvariant()] = $e
+        }
+        else {
+            # Changed outside this helper: drop its stale backup and let the
+            # scan below decide whether it points at the exe again.
+            if ($e.backup -and (Test-Path -LiteralPath $e.backup)) {
+                try { Remove-Item -LiteralPath $e.backup -Force -ErrorAction SilentlyContinue } catch { }
+            }
+        }
     }
-    if ($made -eq 0) { Die "could not find a Desktop or Start Menu folder for the shortcut" }
-    Add-Log ("launch check enabled for " + $dir)
-    Info "Launch check is on. Start Prism from 'Prism Launcher (patched)' from now on."
+
+    # Retarget existing shortcuts that launch this installed exe directly.
+    foreach ($lnk in (Find-PrismShortcutPaths $exeFull)) {
+        $key = ([IO.Path]::GetFullPath($lnk)).ToLowerInvariant()
+        if ($byPath.ContainsKey($key)) { continue }
+        $origArgs = ''
+        $origWorkdir = ''
+        $origIcon = ''
+        $origDesc = ''
+        try {
+            $shell = New-Object -ComObject WScript.Shell
+            $sc = $shell.CreateShortcut($lnk)
+            $origArgs = [string]$sc.Arguments
+            $origWorkdir = [string]$sc.WorkingDirectory
+            $origIcon = [string]$sc.IconLocation
+            $origDesc = [string]$sc.Description
+        } catch {
+            $origArgs = ''
+            $origWorkdir = ''
+            $origIcon = ''
+            $origDesc = ''
+        }
+        $backup = $null
+        $backupCopied = $false
+        try {
+            $backup = New-ShortcutBackupPath
+            Copy-Item -LiteralPath $lnk -Destination $backup -Force
+            $backupCopied = $true
+            $argLine = $baseArgLine
+            if ($origArgs) { $argLine = $argLine + ' -PrismArgs ' + (ConvertTo-QuotedArgument $origArgs) }
+            Save-HelperShortcut $lnk $dir $ps $argLine $exePath $origIcon
+            $entry = @{
+                path    = $lnk
+                backup  = $backup
+                args    = $origArgs
+                target  = $exeFull
+                workdir = $origWorkdir
+                icon    = $origIcon
+                desc    = $origDesc
+            }
+            [void]$manifest.Add($entry)
+            $byPath[$key] = $entry
+            $linked++
+            Info ("  retargeted: " + $lnk)
+        } catch {
+            $failed = $_.Exception.Message
+            if ($backupCopied -and $backup -and (Test-Path -LiteralPath $backup)) {
+                $reverted = $false
+                try {
+                    Copy-Item -LiteralPath $backup -Destination $lnk -Force
+                    $reverted = $true
+                } catch {
+                    Warn ("could not restore " + $lnk + " from " + $backup + ": " + $_.Exception.Message)
+                }
+                if ($reverted) {
+                    try { Remove-Item -LiteralPath $backup -Force -ErrorAction Stop }
+                    catch { Warn ("could not remove shortcut backup " + $backup + ": " + $_.Exception.Message) }
+                }
+            }
+            Warn ("could not retarget " + $lnk + ": " + $failed)
+        }
+    }
+
+    Write-ShortcutManifest $manifest
+
+    if ($linked -gt 0) {
+        # Separate shortcuts created by older helper versions are replaced
+        # by the retargeted existing ones. Keep one the user happened to
+        # name "Prism Launcher (patched)" - it is in $byPath and was just
+        # retargeted like any other shortcut pointing at the exe.
+        foreach ($legacy in (Get-LegacyLaunchShortcutPaths)) {
+            if (-not (Test-Path -LiteralPath $legacy)) { continue }
+            $legacyKey = ([IO.Path]::GetFullPath($legacy)).ToLowerInvariant()
+            if ($byPath.ContainsKey($legacyKey)) { continue }
+            if (Test-ShortcutUsesHelper $legacy) {
+                try {
+                    Remove-Item -LiteralPath $legacy -Force
+                    Info ("  removed old helper shortcut: " + $legacy)
+                } catch {
+                    Warn ("could not remove old helper shortcut " + $legacy + ": " + $_.Exception.Message)
+                }
+            }
+        }
+    }
+
+    if ($linked -eq 0) {
+        # No existing shortcut to retarget: keep the fallback behavior.
+        # A fallback shortcut this helper made is rewritten in place; an
+        # unrelated file of that name is left alone.
+        $shell = New-Object -ComObject WScript.Shell
+        $made = 0
+        foreach ($lnk in (Get-LegacyLaunchShortcutPaths)) {
+            $parent = Split-Path -Parent $lnk
+            if (-not (Test-Path -LiteralPath $parent)) { continue }
+            if ((Test-Path -LiteralPath $lnk) -and -not (Test-ShortcutUsesHelper $lnk)) {
+                Warn ("not overwriting unrelated shortcut " + $lnk)
+                continue
+            }
+            $sc = $shell.CreateShortcut($lnk)
+            $sc.TargetPath = $ps
+            $sc.Arguments = $baseArgLine
+            $sc.WorkingDirectory = $dir
+            $sc.IconLocation = ($exePath + ',0')
+            $sc.Description = 'Prism Launcher (patched) - checks for a newer patched build before it starts'
+            $sc.Save()
+            Info ("  shortcut: " + $lnk)
+            $made++
+        }
+        if ($made -eq 0) { Die "could not find a Desktop or Start Menu folder for the shortcut" }
+        Add-Log ("launch check enabled for " + $dir + " (new shortcuts)")
+        Info "Launch check is on. Start Prism from 'Prism Launcher (patched)' from now on."
+    }
+    else {
+        Add-Log ("launch check enabled for " + $dir + " (" + $linked + " shortcut(s))")
+        Info ("Launch check is on: " + $linked + " Prism shortcut(s) now run it before Prism starts.")
+        Info "Start Prism from your usual shortcut."
+    }
     Info "It asks before updating; Cancel still starts the current version."
+    Info "Double-clicking prismlauncher.exe itself still skips the check."
 }
 
 function Disable-Launch {
@@ -667,19 +1015,97 @@ function Disable-Launch {
         Info "Nothing to remove on this platform; delete the launcher entry you made by hand."
         return
     }
+    $restored = 0
     $removed = 0
-    foreach ($lnk in (Get-LaunchShortcutPaths)) {
-        if (Test-Path -LiteralPath $lnk) {
-            Remove-Item -LiteralPath $lnk -Force
-            Info ("  removed: " + $lnk)
-            $removed++
+    $entries = Read-ShortcutManifest
+    $manifestPaths = @{}
+    foreach ($e in $entries) {
+        try { $manifestPaths[([IO.Path]::GetFullPath([string]$e.path)).ToLowerInvariant()] = $true } catch { }
+    }
+    $remaining = New-Object System.Collections.Generic.List[object]
+    foreach ($e in $entries) {
+        $lnk = [string]$e.path
+        $bak = [string]$e.backup
+        if (-not (Test-Path -LiteralPath $lnk)) {
+            if ($bak -and (Test-Path -LiteralPath $bak)) {
+                try { Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue } catch { }
+            }
+            continue
+        }
+        if (Test-ShortcutUsesHelper $lnk) {
+            $done = $false
+            if ($bak -and (Test-Path -LiteralPath $bak)) {
+                try {
+                    Copy-Item -LiteralPath $bak -Destination $lnk -Force
+                    $done = $true
+                } catch {
+                    Warn ("could not restore " + $lnk + " from its backup: " + $_.Exception.Message)
+                }
+                if ($done) {
+                    $restored++
+                    Info ("  restored: " + $lnk)
+                    try { Remove-Item -LiteralPath $bak -Force -ErrorAction Stop }
+                    catch { Warn ("restored " + $lnk + " but could not remove its backup " + $bak + ": " + $_.Exception.Message) }
+                }
+            }
+            else {
+                if ($bak) { Warn ("the shortcut backup is missing: " + $bak) }
+                try {
+                    Restore-ShortcutFromEntry $e $lnk
+                    $done = $true
+                    $restored++
+                    Info ("  restored from its recorded details: " + $lnk)
+                } catch {
+                    Warn ("could not restore " + $lnk + ": " + $_.Exception.Message)
+                }
+            }
+            if (-not $done) { [void]$remaining.Add($e) }
+        }
+        else {
+            # Changed since enable-launch (for example by the official
+            # installer): leave the user's shortcut alone.
+            if ($bak -and (Test-Path -LiteralPath $bak)) {
+                try { Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue } catch { }
+            }
         }
     }
-    if ($removed -eq 0) {
+    if ($remaining.Count -gt 0) {
+        Write-ShortcutManifest $remaining
+    }
+    elseif (Test-Path -LiteralPath $ShortcutManifest) {
+        Remove-Item -LiteralPath $ShortcutManifest -Force -ErrorAction SilentlyContinue
+    }
+
+    foreach ($legacy in (Get-LegacyLaunchShortcutPaths)) {
+        if (-not (Test-Path -LiteralPath $legacy)) { continue }
+        $legacyKey = ([IO.Path]::GetFullPath($legacy)).ToLowerInvariant()
+        if ($manifestPaths.ContainsKey($legacyKey)) { continue }
+        if (Test-ShortcutUsesHelper $legacy) {
+            try {
+                Remove-Item -LiteralPath $legacy -Force -ErrorAction Stop
+                $removed++
+                Info ("  removed: " + $legacy)
+            } catch {
+                Warn ("could not remove " + $legacy + ": " + $_.Exception.Message)
+            }
+        }
+    }
+
+    if (Test-Path -LiteralPath $ShortcutBackupDir) {
+        try {
+            $left = @(Get-ChildItem -LiteralPath $ShortcutBackupDir -Force -ErrorAction SilentlyContinue)
+            if ($left.Count -eq 0) { Remove-Item -LiteralPath $ShortcutBackupDir -Force -ErrorAction SilentlyContinue }
+        } catch { }
+    }
+
+    if ($remaining.Count -gt 0) {
+        Info ("Some shortcuts could not be restored; run update-launch-disable.cmd again. Backups stay in " + $ShortcutBackupDir)
+    }
+    elseif ($restored -eq 0 -and $removed -eq 0) {
         Info "Launch check is already off; nothing to do."
     }
     else {
-        Add-Log "launch check disabled"
+        Add-Log ("launch check disabled (" + $restored + " restored, " + $removed + " removed)")
         Info "The helper copy and the log stay in:"
         Info ("  " + $StableDir)
     }
@@ -768,9 +1194,11 @@ switch ($Mode) {
     }
     'launch' {
         # Runs before Prism starts. A newer patched build asks with the
-        # three choices; anything else (no update, no network, a version
-        # jump that needs the official update first) just starts the
-        # current launcher. The check is allowed to fail silently: an
+        # three choices; anything else (no update, no network, a newer
+        # official install) just starts the current launcher. A Windows
+        # version jump also asks: Update hands off to the official updater
+        # so the Qt runtime files move first, then the next launch offers
+        # the patched build. The check is allowed to fail silently: an
         # offline launch must still work. The finally block is the promise
         # that Prism opens even when the check itself breaks.
         $dir = $null
@@ -779,6 +1207,13 @@ switch ($Mode) {
             Show-ErrorBox 'Prism Launcher (patched)' ($_.Exception.Message + "`n`nThe launcher was not started.")
             return
         }
+        $launchArgs = $PrismArgs
+        if (-not $launchArgs -and $Rest -and $Rest.Count -gt 0) {
+            $parts = @()
+            foreach ($a in $Rest) { $parts += (ConvertTo-QuotedArgument ([string]$a)) }
+            $launchArgs = $parts -join ' '
+        }
+        $startAfter = $true
         try {
             if (Test-LauncherRunning) {
                 # The user opened the shortcut while Prism was already
@@ -835,7 +1270,48 @@ switch ($Mode) {
                     }
                 }
                 elseif ($action -eq 'wait-jump') {
-                    Add-Log ("launch: " + $release.tag + " needs the official update first; starting current")
+                    $installedRef = Get-DisplayRef $st $dir
+                    $haveText = if ($installedRef) { "you have " + $installedRef } else { "no patched build is recorded" }
+                    if ($st.ignored -eq $release.tag -and -not $Yes) {
+                        Add-Log ("launch: " + $release.tag + " skipped (user choice)")
+                    }
+                    else {
+                        Info ("Prism " + $release.tag + " is available (" + $haveText + ").")
+                        Info "  This Windows version jump needs Prism's official update first; Update opens the official updater."
+                        $choice = 'cancel'
+                        if ($Yes) {
+                            $choice = 'update'
+                        }
+                        else {
+                            $choice = Get-UpdateChoice 'Prism Launcher (patched)' (
+                                "Prism " + $release.tag + " is available (" + $haveText + "). This jump needs Prism's official update first on Windows: Update opens the official updater, then open Prism again.") -DialogOnly
+                        }
+                        if ($choice -eq 'update') {
+                            try {
+                                Start-OfficialUpdater $dir $release.tag
+                                $startAfter = $false
+                                Info ("  opened Prism's official updater for " + $release.tag + ".")
+                            }
+                            catch {
+                                Add-Log ("launch: could not open the official updater: " + $_.Exception.Message)
+                                Show-ErrorBox 'Prism Launcher (patched)' (
+                                    "Prism's official updater could not be started:`n" + $_.Exception.Message +
+                                    "`n`nThe current version will start.")
+                            }
+                        }
+                        elseif ($choice -eq 'ignore') {
+                            if (Test-Path -LiteralPath (Join-Path $dir $MarkerName)) {
+                                Add-IgnoreMarker $dir $release.tag
+                                Add-Log ("launch: " + $release.tag + " skipped (user choice)")
+                            }
+                            else {
+                                Add-Log ("launch: " + $release.tag + " skip not recorded (no marker yet)")
+                            }
+                        }
+                        else {
+                            Add-Log ("launch: " + $release.tag + " version jump cancelled")
+                        }
+                    }
                 }
                 elseif ($action -eq 'wait-newer-official') {
                     Add-Log ("launch: the official build is newer than " + $release.tag + "; starting current")
@@ -846,8 +1322,8 @@ switch ($Mode) {
             Add-Log ("launch check failed: " + $_.Exception.Message)
         }
         finally {
-            if (-not $NoStart) {
-                try { Start-Prism $dir $Rest }
+            if (-not $NoStart -and $startAfter) {
+                try { Start-Prism $dir $launchArgs }
                 catch { Show-ErrorBox 'Prism Launcher (patched)' ("Could not start Prism:`n" + $_.Exception.Message) }
             }
         }

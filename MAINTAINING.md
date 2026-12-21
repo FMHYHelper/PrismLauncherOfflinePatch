@@ -796,3 +796,56 @@ files, neither of which is part of the identity hash, so this was the
 first rebuild to hit the untouched final branch.
 
 - Changed: `scripts/decide.ps1`, this section, and KIT-VERSION.
+
+### The launch check covers Windows shortcuts and version jumps (kit 32)
+
+Two gaps remained in the opt-in launch check. It only knew the separate
+**Prism Launcher (patched)** shortcuts it created itself, so a user who
+kept using the installer's own Desktop or Start Menu shortcut bypassed
+the check. And on Windows a version jump (a newer line offered beside an
+older install such as 11.0.0) went down the `wait-jump` path, which the
+`launch` mode skipped in silence: no prompt appeared, so Update never
+offered to run the official updater that moves the Qt runtime first.
+
+- Windows `enable-launch` now retargets every existing `.lnk` under the
+  user's Desktop, Start Menu and taskbar pinned folder whose target is
+  this install's `prismlauncher.exe`. It keeps the shortcut's name, icon,
+  description and arguments (passed to the helper through `-PrismArgs`
+  with `ConvertTo-QuotedArgument`) and writes a backup of the original
+  `.lnk` under `%LocalAppData%\PrismPatcher\shortcut-backups` plus a
+  `shortcuts.json` record with the original target, arguments, working
+  directory, icon and description. A second enable refreshes the same
+  shortcuts instead of adding backups. If no shortcut points at the exe,
+  it still creates the **Prism Launcher (patched)** fallback shortcuts.
+- `disable-launch` restores each original `.lnk` from its backup, or
+  rebuilds it from the recorded details when the backup was deleted, and
+  removes old fallback shortcuts. A failed restore stays recorded for a
+  retry; writes to `shortcuts.json` go through a temp-file replace, and
+  an unreadable manifest stops the command instead of discarding
+  backups.
+- The Windows jump prompt now appears in `launch`: Update (or `-Yes`)
+  starts the folder's own `prismlauncher_updater.exe` with
+  `--install-version <tag>` and does not start the patched exe
+  afterwards; Cancel and Skip start the current version, with Skip
+  recording the release in the marker. The jump branch never swaps the
+  exe or rewrites the marker. Upstream 11.0.0 and 12.0.0 updaters both
+  accept `--install-version`; 12.0.0 derives its root and data paths on
+  Windows without `--dir`. A missing updater is reported and the current
+  version still starts.
+- The dialog sizes its label from the message length so the longer jump
+  text fits.
+- The self-test now points `LOCALAPPDATA` at its sandbox on Windows so
+  settings, logs and shortcut backups stay out of the runner profile.
+  Stage 13 builds an older-line marker and proves `launch` reaches the
+  official-updater prompt without swapping; stage 14 proves `-Yes` fails
+  safely with no updater and hands `--install-version <tag>` to a mock
+  updater without a swap or backup; stage 15 creates a real shortcut in
+  the runner's Start Menu (or Desktop), retargets it, checks arguments
+  and backup, re-enables idempotently, restores it, and deletes the
+  backup to prove the recorded-details rebuild. The local rig was not
+  run for this kit because `enable-launch` writes to the real Start
+  Menu/Desktop; CI is the first behavioral run.
+- `update-patcher.sh` only bumps its marker `helper` field to `kit-32`.
+- Moved: `updater/update-patcher.ps1`, `updater/update-patcher.sh`,
+  `scripts/selftest-helper.ps1`, the Windows `.cmd` wrappers, `README.md`,
+  `docs/release-notes-template.md`, this section, and KIT-VERSION.
