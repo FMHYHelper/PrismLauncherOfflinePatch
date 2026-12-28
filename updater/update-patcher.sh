@@ -28,8 +28,8 @@
 #   status         show what is installed and what the timer is
 #
 # The source repository is baked in per release (the repo the asset came
-# from). Override once with --repo owner/name. All it ever talks to is the
-# GitHub API and download servers of that one repository.
+# from). Override once with --repo owner/name. All it ever talks to is
+# GitHub: release pages and download servers of that one repository.
 #
 # Files:
 #   .update-patcher.json  - marker written next to the installed target; its
@@ -328,6 +328,31 @@ fetch() { # $1 = url, $2 = output file
 # directory (assets + checksums.txt + tag.txt): used by the kit's self-test
 # and rigs; no network involved.
 
+get_latest_tag() {
+  # GitHub redirects /releases/latest to /releases/tag/<tag>. Following
+  # that redirect does not use GitHub's API, so an exhausted API budget
+  # cannot block the update check.
+  local url="https://github.com/$REPO/releases/latest" final="" hdrs=""
+  if command -v curl >/dev/null 2>&1; then
+    final="$(curl -fsSIL --connect-timeout 5 --max-time 20 -o /dev/null -w '%{url_effective}' "$url" 2>/dev/null)" || final=""
+  fi
+  if [ -z "$final" ] && command -v wget >/dev/null 2>&1; then
+    hdrs="$(wget --server-response --spider --max-redirect=0 --timeout=20 --tries=1 \
+      -U 'prism-patch-update-helper' "$url" 2>&1 || true)"
+    final="$(printf '%s\n' "$hdrs" | sed -n 's/^[[:space:]]*[Ll]ocation:[[:space:]]*//p' \
+      | tail -n 1 | tr -d '\r')"
+  fi
+  case "$final" in
+    */releases/tag/*) ;;
+    *) return 1 ;;
+  esac
+  final="${final#*/releases/tag/}"
+  final="${final%%[?#]*}"
+  final="${final%/}"
+  [ -n "$final" ] || return 1
+  printf '%s' "$final"
+}
+
 get_release() {
   if [ -n "$SRCDIR" ]; then
     [ -f "$SRCDIR/tag.txt" ] || { release_error "tag.txt missing in $SRCDIR"; return 1; }
@@ -339,22 +364,10 @@ get_release() {
   fi
   command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 || \
     { release_error "need curl or wget to reach GitHub"; return 1; }
-  if command -v curl >/dev/null 2>&1; then
-    JSON="$(curl -fsSL --connect-timeout 5 --max-time 20 -H 'User-Agent: prism-patch-update-helper' \
-      "https://api.github.com/repos/$REPO/releases/latest")" || { release_error "could not reach the GitHub API"; return 1; }
-  else
-    JSON="$(wget -qO- --timeout=20 --tries=1 -U 'prism-patch-update-helper' \
-      "https://api.github.com/repos/$REPO/releases/latest")" || { release_error "could not reach the GitHub API"; return 1; }
-  fi
-  TAG="$(printf '%s' "$JSON" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
-  [ -n "$TAG" ] || { release_error "could not read the latest release tag (rate limit?)"; return 1; }
+  TAG="$(get_latest_tag)" || \
+    { release_error "could not read the latest release tag for $REPO from GitHub (no release published, or no network)"; return 1; }
   if [ "$OS" = "Linux" ]; then ASSET_NAME="$ASSET_LINUX"; else ASSET_NAME="PrismLauncher-macOS-$TAG.dmg"; fi
-  ASSET_URL="$(printf '%s' "$JSON" | grep -o '"browser_download_url"[^,]*' \
-    | sed 's/.*"\(https[^"]*\)".*/\1/' \
-    | while IFS= read -r u; do
-        if [ "$(basename "$u")" = "$ASSET_NAME" ]; then printf '%s\n' "$u"; fi
-      done | head -n 1)"
-  [ -n "$ASSET_URL" ] || { release_error "this release ($TAG) has no $ASSET_NAME - the copy may not build this platform"; return 1; }
+  ASSET_URL="https://github.com/$REPO/releases/download/$TAG/$ASSET_NAME"
 }
 
 # ---- Linux: locate, download, verify, swap ------------------------------------
@@ -436,11 +449,11 @@ install_linux() {
   OLD_IGN="$(marker_field ignored "$TARGET_DIR/$MARKER" || true)"
   if [ "$OLD_IGN" = "$TAG" ]; then OLD_IGN=""; fi
   if [ -n "$OLD_IGN" ]; then
-    printf '{"tag":"%s","asset":"%s","sha256":"%s","repo":"%s","target":"%s","installed_at":"%s","helper":"kit-32","ignored":"%s"}\n' \
+    printf '{"tag":"%s","asset":"%s","sha256":"%s","repo":"%s","target":"%s","installed_at":"%s","helper":"kit-33","ignored":"%s"}\n' \
       "$TAG" "$ASSET_NAME" "$GOT" "$REPO" "$TARGET" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$OLD_IGN" > "$TARGET_DIR/$MARKER" \
       || die "could not write the marker file"
   else
-    printf '{"tag":"%s","asset":"%s","sha256":"%s","repo":"%s","target":"%s","installed_at":"%s","helper":"kit-32"}\n' \
+    printf '{"tag":"%s","asset":"%s","sha256":"%s","repo":"%s","target":"%s","installed_at":"%s","helper":"kit-33"}\n' \
       "$TAG" "$ASSET_NAME" "$GOT" "$REPO" "$TARGET" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" > "$TARGET_DIR/$MARKER" \
       || die "could not write the marker file"
   fi
@@ -525,11 +538,11 @@ install_macos() {
   OLD_IGN="$(marker_field ignored "$APP_DIR/$MARKER" || true)"
   if [ "$OLD_IGN" = "$TAG" ]; then OLD_IGN=""; fi
   if [ -n "$OLD_IGN" ]; then
-    printf '{"tag":"%s","asset":"%s","sha256":"%s","repo":"%s","target":"%s","installed_at":"%s","helper":"kit-32","ignored":"%s"}\n' \
+    printf '{"tag":"%s","asset":"%s","sha256":"%s","repo":"%s","target":"%s","installed_at":"%s","helper":"kit-33","ignored":"%s"}\n' \
       "$TAG" "$ASSET_NAME" "$GOT" "$REPO" "$MAC_APP" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$OLD_IGN" > "$APP_DIR/$MARKER" \
       || die "could not write the marker file"
   else
-    printf '{"tag":"%s","asset":"%s","sha256":"%s","repo":"%s","target":"%s","installed_at":"%s","helper":"kit-32"}\n' \
+    printf '{"tag":"%s","asset":"%s","sha256":"%s","repo":"%s","target":"%s","installed_at":"%s","helper":"kit-33"}\n' \
       "$TAG" "$ASSET_NAME" "$GOT" "$REPO" "$MAC_APP" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" > "$APP_DIR/$MARKER" \
       || die "could not write the marker file"
   fi

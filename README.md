@@ -228,9 +228,10 @@ patches, nothing else. The helper is a stand-in for your own hands - it
 downloads the newest release from *this* repository (the copy's repository
 name is baked into the script when that release is published), checks the
 file against `checksums.txt`, backs the old file up, and swaps the new one
-in. It talks to exactly two things: that repository's GitHub API and its
-download servers. The scripts are plain text - read them before running
-them; that is the point of everything here.
+in. The update check reads that repository's public release pages and
+downloads from its GitHub release servers, so it keeps working when GitHub's
+API rate limit is spent. The scripts are plain text - read them before
+running them; that is the point of everything here.
 
 **Windows:** download `update-patcher.ps1` and the `.cmd` wrappers into any
 folder. The first run asks where your Prism Launcher folder is; every later
@@ -238,11 +239,17 @@ run compares versions and only acts when a newer patched build exists. It
 also knows the one Windows trap from the section above - a version jump
 needs the official update first (the folder's Qt runtime files move with
 it). On a jump the launch check still asks: Update opens the folder's own
-`prismlauncher_updater.exe` for the offered version, and once that official
-update has run the next launch offers the patched build for the new line.
-`update-prism.cmd` and the background check never swap across a jump
-either; once the official update has run, the next check offers the patched
-build. The wrappers:
+`prismlauncher_updater.exe` for the offered version. The updater reads
+GitHub's release list through the unauthenticated API; when that budget is
+spent or nearly spent, Update downloads and opens Prism's official Windows
+installer for the same version instead, so the jump still goes through the
+official update rather than a helper swap. Portable Windows copies cannot
+use the installer and are told to wait an hour or switch networks. In both
+cases the helper never swaps the exe or changes the marker; once the
+official update has run, the next launch offers the patched build for the
+new line. `update-prism.cmd` and the background check never swap across a
+jump either; once the official update has run, the next check offers the
+patched build. The wrappers:
 
 - `update-launch-enable.cmd` - recommended: makes your existing Prism
   Launcher shortcuts (Desktop, Start Menu, taskbar) run the launch check
@@ -311,10 +318,11 @@ and a log in your profile folder (`%LocalAppData%\PrismPatcher` on Windows,
 the copy of the helper and the original shortcut backups used when the
 launch check is enabled; run `update-launch-disable.cmd` before deleting it,
 so your shortcuts point at Prism again. Delete the marker and the folder to
-forget everything else. If the official updater replaced the launcher in
-between, the helper notices, says so, and puts the newest patched build back
-on top - exactly the routine from the version-jump section above. Backups
-(`*.bak-...`) accumulate next to the install; delete old ones by hand.
+forget everything else. If the official updater or installer replaced the
+launcher in between, the helper notices, says so, and puts the newest patched
+build back on top - exactly the routine from the version-jump section
+above. Backups (`*.bak-...`) accumulate next to the install; delete old ones
+by hand.
 
 ---
 

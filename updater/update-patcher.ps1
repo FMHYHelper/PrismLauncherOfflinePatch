@@ -27,8 +27,10 @@
 #   status         show what is installed and what the background task is
 #
 # The source repository is baked in per release (the repo the asset came
-# from). Override once with -Repo owner/name. All it ever talks to is the
-# GitHub API and download servers of that one repository.
+# from). Override once with -Repo owner/name. It talks to GitHub only:
+# release pages and download servers of that repository, plus GitHub's
+# rate-limit check and, when the Windows updater would hit that limit,
+# Prism's official Windows installer from the upstream repository.
 #
 # Files:
 #   .update-patcher.json  - marker written next to the installed exe; its
@@ -123,10 +125,49 @@ function Read-Checksums([string]$Path) {
     return $map
 }
 
+function Get-LatestReleaseTag([string]$RepoPath) {
+    # The releases/latest page redirects to releases/tag/<tag> without using
+    # GitHub's API, so an exhausted API budget cannot block the update check.
+    $url = 'https://github.com/' + $RepoPath + '/releases/latest'
+    $final = ''
+    $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
+    if ($curl) {
+        try {
+            $target = & curl.exe -fsSIL --connect-timeout 5 --max-time 15 -o NUL -w '%{url_effective}' $url 2>$null
+            if ($LASTEXITCODE -eq 0 -and $target) {
+                $final = [string]($target | Select-Object -First 1)
+            }
+        }
+        catch { $final = '' }
+    }
+    if (-not $final) {
+        try {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+            $resp = Invoke-WebRequest -Uri $url -UseBasicParsing -Headers @{ 'User-Agent' = 'prism-patch-update-helper' } -TimeoutSec 15
+            $base = $resp.BaseResponse
+            if ($base) {
+                if ($base.PSObject.Properties['ResponseUri'] -and $base.ResponseUri) {
+                    $final = [string]$base.ResponseUri.AbsoluteUri
+                }
+                elseif ($base.PSObject.Properties['RequestMessage'] -and $base.RequestMessage -and $base.RequestMessage.RequestUri) {
+                    $final = [string]$base.RequestMessage.RequestUri.AbsoluteUri
+                }
+            }
+        }
+        catch { $final = '' }
+    }
+    if ($final -match '/releases/tag/([^?#]+?)/?$') {
+        return [Uri]::UnescapeDataString($Matches[1])
+    }
+    Die ("could not read the latest release tag for " + $RepoPath + " from GitHub (no release published, or no network)")
+}
+
 function Get-ReleaseInfo {
     # Returns @{ tag; body; assets (name -> source path or download URL) }.
-    # With -SourceDir the "release" is a local directory holding the assets,
-    # a checksums.txt and a tag.txt - used by the kit's self-test and rigs.
+    # The body is empty for live releases now that the check avoids GitHub's
+    # API; apply prints a link to the release page instead. With -SourceDir
+    # the "release" is a local directory holding the assets, a checksums.txt
+    # and a tag.txt - used by the kit's self-test and rigs.
     if ($SourceDir) {
         if (-not (Test-Path -LiteralPath $SourceDir)) { Die "SourceDir not found: $SourceDir" }
         $tagFile = Join-Path $SourceDir 'tag.txt'
@@ -146,12 +187,15 @@ function Get-ReleaseInfo {
             'its source already - or pass it once with -Repo owner/name.'
         ) -join "`n")
     }
+    $repoPath = $Repo.Trim().Trim('/')
+    $tag = Get-LatestReleaseTag $repoPath
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-    $rel = Invoke-RestMethod -Uri ("https://api.github.com/repos/" + $Repo + "/releases/latest") -Headers @{ 'User-Agent' = 'prism-patch-update-helper' } -TimeoutSec 10
+    $encTag = [Uri]::EscapeDataString($tag)
+    $base = 'https://github.com/' + $repoPath + '/releases/download/' + $encTag + '/'
     $assets = @{}
-    foreach ($a in @($rel.assets)) { $assets[$a.name] = $a.browser_download_url }
-    $body = [string]$rel.body
-    return @{ tag = [string]$rel.tag_name; body = $body; assets = $assets }
+    $assets[$AssetName] = $base + $AssetName
+    $assets['checksums.txt'] = $base + 'checksums.txt'
+    return @{ tag = $tag; body = ''; assets = $assets }
 }
 
 function Invoke-AssetDownload([string]$Source, [string]$OutFile) {
@@ -245,12 +289,107 @@ function Start-Prism([string]$DirPath, [string]$Arguments) {
     }
 }
 
+function Get-GitHubCoreRemaining {
+    # The official updater fetches GitHub's unauthenticated release list
+    # before it downloads anything; that budget is 60 requests an hour per
+    # IP and HTTP 403 ends the updater. The rate_limit endpoint itself does
+    # not count against the budget. Returns -1 when the check is unknown.
+    if ($SourceDir) {
+        # -SourceDir is the offline test release; the self-test sets the
+        # override to exercise the rate-limited fallback without network.
+        if ($env:PRISM_PATCHER_TEST_CORE_REMAINING) {
+            try { return [int]$env:PRISM_PATCHER_TEST_CORE_REMAINING } catch { return -1 }
+        }
+        return -1
+    }
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        $r = Invoke-RestMethod -Uri 'https://api.github.com/rate_limit' -Headers @{ 'User-Agent' = 'prism-patch-update-helper' } -TimeoutSec 6
+        if ($r -and $r.resources -and $r.resources.core) {
+            return [int]$r.resources.core.remaining
+        }
+    }
+    catch { }
+    return -1
+}
+
+function Test-PortableInstall([string]$DirPath) {
+    # The official updater treats a portable.txt file or a UserData folder
+    # beside the exe as a portable install; an installer cannot update one.
+    if (Test-Path -LiteralPath (Join-Path $DirPath 'portable.txt')) { return $true }
+    if (Test-Path -LiteralPath (Join-Path $DirPath 'UserData') -PathType Container) { return $true }
+    return $false
+}
+
+function Get-OfficialInstallerSource([string]$Tag) {
+    # The self-test can put a stand-in installer in its local test release
+    # folder, so the fallback runs without network or a real setup.
+    if ($SourceDir) {
+        $local = Join-Path $SourceDir ('PrismLauncher-Windows-MSVC-Setup-' + $Tag + '.exe')
+        if (Test-Path -LiteralPath $local) { return $local }
+        Die ("official installer for " + $Tag + " not found in SourceDir")
+    }
+    $encTag = [Uri]::EscapeDataString($Tag)
+    return ('https://github.com/PrismLauncher/PrismLauncher/releases/download/' + $encTag + '/PrismLauncher-Windows-MSVC-Setup-' + $Tag + '.exe')
+}
+
+function Invoke-OfficialInstaller([string]$Source, [string]$Tag, [string]$DirPath) {
+    $installer = $Source
+    if ($Source -match '^https?://') {
+        $safeTag = ($Tag -replace '[^A-Za-z0-9._-]', '_')
+        $unique = [guid]::NewGuid().ToString('N').Substring(0, 8)
+        $installer = Join-Path ([IO.Path]::GetTempPath()) ('PrismLauncher-Windows-MSVC-Setup-' + $safeTag + '-' + $unique + '.exe')
+        Info ("  downloading Prism's official installer for " + $Tag + " ...")
+        try {
+            Invoke-AssetDownload $Source $installer
+            $item = Get-Item -LiteralPath $installer -ErrorAction Stop
+            if ($item.Length -lt 2) { throw ("the downloaded official installer is empty: " + $Source) }
+            $stream = [IO.File]::OpenRead($installer)
+            try {
+                $b1 = $stream.ReadByte()
+                $b2 = $stream.ReadByte()
+            }
+            finally { $stream.Dispose() }
+            if ($b1 -ne 0x4D -or $b2 -ne 0x5A) {
+                throw ("the download was not a Windows program: " + $Source)
+            }
+        }
+        catch {
+            Remove-Item -LiteralPath $installer -Force -ErrorAction SilentlyContinue
+            throw
+        }
+    }
+    # The NSIS installer accepts /D=<folder> (unquoted, last argument) so the
+    # official update lands on the same install even if its registry key is
+    # missing; the GUI still lets the user confirm the destination.
+    Start-Process -FilePath $installer -WorkingDirectory (Split-Path -Parent $installer) -ArgumentList ('/D=' + $DirPath) | Out-Null
+    return $installer
+}
+
 function Start-OfficialUpdater([string]$DirPath, [string]$Tag) {
     # A Windows version jump cannot be done by swapping only the exe: the
     # Qt runtime files have to move first, and Prism's official updater owns
     # them. Hand the jump off to that updater with the matching tag (both
     # the 11.0.0 and newer updaters know --install-version); the patched exe
     # is offered again on the next launch.
+    #
+    # The updater pages through the repo's releases in blocks of 30 using
+    # unauthenticated GitHub API calls; GitHub answers HTTP 403 once the
+    # hourly per-IP budget is spent. With fewer than 5 requests left the
+    # updater can run out mid-list, so download and run Prism's official
+    # Windows installer for the same tag instead: it is still the official
+    # update, and the helper itself never swaps the exe or touches the
+    # marker. Portable copies need the updater itself, so they get a message.
+    $remaining = Get-GitHubCoreRemaining
+    if ($remaining -ge 0 -and $remaining -lt 5) {
+        if (Test-PortableInstall $DirPath) {
+            Die ("GitHub's API rate limit is too low on this network for Prism's official updater to check for " + $Tag + ". Wait an hour or switch networks and try again; a portable copy needs the updater itself.")
+        }
+        $source = Get-OfficialInstallerSource $Tag
+        $installer = Invoke-OfficialInstaller $source $Tag $DirPath
+        Add-Log ("launch: " + $Tag + " version jump - GitHub API rate limit too low (" + $remaining + " left), opened Prism's official installer (" + $installer + ")")
+        return 'installer'
+    }
     $updater = Join-Path $DirPath 'prismlauncher_updater.exe'
     if (-not (Test-Path -LiteralPath $updater)) {
         Die ("prismlauncher_updater.exe was not found in " + $DirPath)
@@ -258,6 +397,7 @@ function Start-OfficialUpdater([string]$DirPath, [string]$Tag) {
     $argLine = '--install-version ' + (ConvertTo-QuotedArgument $Tag)
     Start-Process -FilePath $updater -WorkingDirectory $DirPath -ArgumentList $argLine
     Add-Log ("launch: " + $Tag + " version jump - opened Prism's official updater (" + $argLine + ")")
+    return 'updater'
 }
 
 function Test-LauncherRunning {
@@ -357,7 +497,7 @@ function Write-Marker([string]$DirPath, [hashtable]$M) {
 function Add-IgnoreMarker([string]$DirPath, [string]$IgnoredTag) {
     # Records "the user chose to skip this exact version" on the marker,
     # keeping every field it already carries.
-    $rec = @{ helper = 'kit-32' }
+    $rec = @{ helper = 'kit-33' }
     $m = Read-Marker $DirPath
     if ($m) {
         foreach ($p in $m.PSObject.Properties) { $rec[$p.Name] = $p.Value }
@@ -469,8 +609,9 @@ function Resolve-Action([hashtable]$Release, $st, [string]$DirPath) {
     #                         update rights them - so the official update goes
     #                         first, then this helper re-applies the patch.
     #                         The launch check offers Update (opens the local
-    #                         official updater) / Cancel / Skip; apply and auto
-    #                         wait without swapping.
+    #                         official updater, or Prism's official installer
+    #                         when GitHub's API rate limit is too low) / Cancel
+    #                         / Skip; apply and auto wait without swapping.
     #   update              - safe to fetch and swap
     $newest = $Release.tag
     if ($st.intact -and $st.tag -and ((Compare-PrismTags $st.tag $newest) -ge 0)) { return 'current' }
@@ -587,7 +728,7 @@ function Invoke-Update([hashtable]$Release, [string]$DirPath, [bool]$NonInteract
             sha256       = $placed
             repo         = $Repo
             installed_at = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
-            helper       = 'kit-32'
+            helper       = 'kit-33'
         }
         # an ignore of an OLDER version carries forward; installing the
         # ignored version itself is what clears it
@@ -1185,7 +1326,7 @@ switch ($Mode) {
                 if ($release.body) {
                     $release.body -split "`n" | Select-Object -First 40 | ForEach-Object { Info ("  " + $_) }
                 } else {
-                    Info ("  see the release page: https://github.com/" + $Repo + "/releases")
+                    Info ("  see the release page: https://github.com/" + $Repo + "/releases/tag/" + [Uri]::EscapeDataString($release.tag))
                 }
                 Info ""
                 $null = Invoke-Update $release $dir $Yes
@@ -1197,11 +1338,14 @@ switch ($Mode) {
         # three choices; anything else (no update, no network, a newer
         # official install) just starts the current launcher. A Windows
         # version jump also asks: Update hands off to the official updater
+        # (or its official installer when GitHub's API rate limit is too low)
         # so the Qt runtime files move first, then the next launch offers
         # the patched build. The check is allowed to fail silently: an
         # offline launch must still work. The finally block is the promise
         # that Prism opens even when the check itself breaks.
-        $dir = $null
+        # Keep the -Dir parameter readable by Resolve-InstallDir: PowerShell
+        # variable names ignore case, so clearing $dir here would also clear $Dir.
+        $dir = $Dir
         try { $dir = Resolve-InstallDir }
         catch {
             Show-ErrorBox 'Prism Launcher (patched)' ($_.Exception.Message + "`n`nThe launcher was not started.")
@@ -1277,25 +1421,30 @@ switch ($Mode) {
                     }
                     else {
                         Info ("Prism " + $release.tag + " is available (" + $haveText + ").")
-                        Info "  This Windows version jump needs Prism's official update first; Update opens the official updater."
+                        Info "  This Windows version jump needs Prism's official update first; Update opens the official updater (or Prism's official installer when GitHub's API rate limit is spent or nearly spent)."
                         $choice = 'cancel'
                         if ($Yes) {
                             $choice = 'update'
                         }
                         else {
                             $choice = Get-UpdateChoice 'Prism Launcher (patched)' (
-                                "Prism " + $release.tag + " is available (" + $haveText + "). This jump needs Prism's official update first on Windows: Update opens the official updater, then open Prism again.") -DialogOnly
+                                "Prism " + $release.tag + " is available (" + $haveText + "). This jump needs Prism's official update first on Windows: Update opens the official updater (or Prism's official installer when GitHub's API rate limit is spent or nearly spent), then open Prism again.") -DialogOnly
                         }
                         if ($choice -eq 'update') {
                             try {
-                                Start-OfficialUpdater $dir $release.tag
+                                $via = Start-OfficialUpdater $dir $release.tag
                                 $startAfter = $false
-                                Info ("  opened Prism's official updater for " + $release.tag + ".")
+                                if ($via -eq 'installer') {
+                                    Info ("  opened Prism's official installer for " + $release.tag + ".")
+                                }
+                                else {
+                                    Info ("  opened Prism's official updater for " + $release.tag + ".")
+                                }
                             }
                             catch {
-                                Add-Log ("launch: could not open the official updater: " + $_.Exception.Message)
+                                Add-Log ("launch: could not open the official update: " + $_.Exception.Message)
                                 Show-ErrorBox 'Prism Launcher (patched)' (
-                                    "Prism's official updater could not be started:`n" + $_.Exception.Message +
+                                    "Prism's official update could not be started:`n" + $_.Exception.Message +
                                     "`n`nThe current version will start.")
                             }
                         }

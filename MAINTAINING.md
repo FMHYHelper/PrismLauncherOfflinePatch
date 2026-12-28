@@ -849,3 +849,47 @@ offered to run the official updater that moves the Qt runtime first.
 - Moved: `updater/update-patcher.ps1`, `updater/update-patcher.sh`,
   `scripts/selftest-helper.ps1`, the Windows `.cmd` wrappers, `README.md`,
   `docs/release-notes-template.md`, this section, and KIT-VERSION.
+
+### The helper works when GitHub's API budget is spent (kit 33)
+
+Prism's official updater 12.0.0 fetches the release list from GitHub's
+unauthenticated API on startup, even with `--install-version <tag>`. That
+budget is 60 requests an hour per IP, and an HTTP 403 ends the updater before
+it installs anything. On a spent network the updater log shows
+`API rate limit exceeded`, the process exits 1, and the Windows version jump
+stalls. The helper's own release lookup used the same API endpoint, so the
+rate limit blocked its checks too.
+
+- Both helpers now find the newest release tag from
+  `https://github.com/<repo>/releases/latest`, which redirects to
+  `/releases/tag/<tag>` without touching the API, and build the asset and
+  `checksums.txt` URLs from `releases/download/<tag>/`. PowerShell uses
+  `curl.exe -I -L` (falling back to `Invoke-WebRequest`), and the shell script
+  uses curl's effective URL or the `Location` header from wget. The update
+  check no longer calls `api.github.com`; `apply` shows the release page link
+  instead of the API's release body preview.
+- On a Windows version jump, `Start-OfficialUpdater` asks
+  `https://api.github.com/rate_limit` first. That endpoint does not count
+  against the budget; an unknown check keeps the existing updater path. The
+  updater pages through releases 30 at a time, so fewer than 5 requests left
+  is treated as exhausted. Then the helper downloads Prism's official
+  `PrismLauncher-Windows-MSVC-Setup-<tag>.exe` from the upstream release's
+  direct asset URL, checks that it is a Windows executable, and starts it with
+  `/D=<install folder>`. The installer runs as the official update; the
+  helper still never swaps the exe or changes the marker, so the next launch
+  offers the patched build. Portable copies (`portable.txt` or a `UserData`
+  folder) cannot use the installer and get a message to wait an hour or
+  switch networks. When at least 5 requests remain, Update still launches
+  the folder's `prismlauncher_updater.exe --install-version <tag>` unchanged.
+- `launch` no longer clears the `-Dir` parameter before resolving the
+  install folder: the old `$dir = $null` assignment collided with `$Dir`
+  because PowerShell names ignore case. A first `launch -Dir ...` call with
+  no saved settings used to report that the folder could not be found.
+- Marker `helper` fields in both scripts move to `kit-33`. The Windows
+  self-test adds stage 16: with the local test release's mock installer and
+  `PRISM_PATCHER_TEST_CORE_REMAINING=0`, a jump opens the official installer
+  without a swap or backup, and the same jump on a portable-marked folder is
+  refused safely. CI remains the behavioral check.
+- Changed: `updater/update-patcher.ps1`, `updater/update-patcher.sh`,
+  `scripts/selftest-helper.ps1`, `README.md`,
+  `docs/release-notes-template.md`, this section, and KIT-VERSION.

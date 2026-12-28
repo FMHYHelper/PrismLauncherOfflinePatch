@@ -32,7 +32,10 @@
 #       and a missing updater fails safely, without swapping the exe itself,
 #   15. on Windows, enable-launch retargets an existing shortcut in place,
 #       keeps its arguments and backup, a second enable refreshes it, and
-#       disable-launch restores the original backup.
+#       disable-launch restores the original backup,
+#   16. on Windows, a jump with GitHub's API budget spent opens Prism's
+#       official installer instead (mock, no network), while a portable
+#       copy is told to wait - still without swapping the exe or marker.
 #
 # A red self-test keeps the release from publishing (the publish job waits
 # on this one). Exit code 0 = all checks passed.
@@ -500,7 +503,7 @@ try {
         $rc12b = Invoke-Helper 'launch' '' -Yes -NoStart
         Check "launch -Yes on a jump without an updater exits 0" ($rc12b -eq 0)
         $out12b = ($script:lastHelperOut -join "`n")
-        Check "launch -Yes on a jump without an updater reports it" ($out12b -match 'official updater could not be started')
+        Check "launch -Yes on a jump without an updater reports it" ($out12b -match 'official update could not be started')
         $markerNow = Get-Content $mp -Raw
         Check "launch -Yes without an updater did not swap" ($markerNow -match ('"tag":"' + [regex]::Escape($jumpTag) + '"'))
         $backups = @(Get-ChildItem (Join-Path $root 'install') -Filter 'prismlauncher.exe.bak-*')
@@ -603,6 +606,66 @@ try {
         }
         else {
             Write-Output "SKIP enable-launch shortcut test (no Desktop or Start Menu folder)"
+        }
+
+        # ---- 16. rate-limited jump falls back to Prism's official installer ----
+        # Prism's official updater starts with an unauthenticated GitHub API
+        # request, which HTTP 403 ends once the hourly per-IP budget is spent.
+        # The helper asks the rate_limit endpoint (which does not count
+        # against that budget) and, when the budget is gone, runs Prism's
+        # official installer for the same tag instead. This stages where.exe
+        # as a stand-in installer and uses -SourceDir plus the test override
+        # so no network is touched.
+        if (Test-Path -LiteralPath $whereExe) {
+            $fallbackDir = Join-Path $root 'fallback-release'
+            New-Item -ItemType Directory -Force -Path $fallbackDir | Out-Null
+            Copy-Item -LiteralPath (Join-Path $SourceDir 'tag.txt') -Destination (Join-Path $fallbackDir 'tag.txt')
+            $fakeInstaller = Join-Path $fallbackDir ('PrismLauncher-Windows-MSVC-Setup-' + $Tag + '.exe')
+            Copy-Item -LiteralPath $whereExe -Destination $fakeInstaller -Force
+            try {
+                $env:PRISM_PATCHER_TEST_CORE_REMAINING = '0'
+                $rc15 = Invoke-Helper 'launch' $fallbackDir -Yes -NoStart
+            }
+            finally {
+                Remove-Item Env:PRISM_PATCHER_TEST_CORE_REMAINING -ErrorAction SilentlyContinue
+            }
+            Check "rate-limited jump exits 0" ($rc15 -eq 0)
+            $out15 = ($script:lastHelperOut -join "`n")
+            Check "rate-limited jump opens Prism's official installer" (
+                ($out15 -match "opened Prism's official installer for ") -and
+                ($out15 -match [regex]::Escape($Tag)))
+            $logPath = Join-Path $env:LOCALAPPDATA 'PrismPatcher/update-check.log'
+            $logText = if (Test-Path -LiteralPath $logPath) { Get-Content -LiteralPath $logPath -Raw } else { '' }
+            Check "rate-limited jump records the installer fallback" (
+                $logText -match "version jump - GitHub API rate limit too low \(0 left\), opened Prism's official installer \(")
+            $markerNow = Get-Content $mp -Raw
+            Check "rate-limited jump did not swap" ($markerNow -match ('"tag":"' + [regex]::Escape($jumpTag) + '"'))
+            $backups = @(Get-ChildItem (Join-Path $root 'install') -Filter 'prismlauncher.exe.bak-*')
+            Check "rate-limited jump made no backup" ($backups.Count -eq 3)
+            # Let the mock installer exit before the sandbox is cleaned up.
+            Start-Sleep -Milliseconds 500
+
+            $portableMarker = Join-Path $root 'install/portable.txt'
+            [IO.File]::WriteAllText($portableMarker, "portable`n")
+            try {
+                $env:PRISM_PATCHER_TEST_CORE_REMAINING = '0'
+                $rc15b = Invoke-Helper 'launch' $fallbackDir -Yes -NoStart
+            }
+            finally {
+                Remove-Item Env:PRISM_PATCHER_TEST_CORE_REMAINING -ErrorAction SilentlyContinue
+                Remove-Item -LiteralPath $portableMarker -Force -ErrorAction SilentlyContinue
+            }
+            Check "rate-limited portable jump exits 0 (safe)" ($rc15b -eq 0)
+            $out15b = ($script:lastHelperOut -join "`n")
+            Check "rate-limited portable jump explains the updater is required" (
+                $out15b -match 'portable copy needs the updater itself')
+            $markerNow = Get-Content $mp -Raw
+            Check "rate-limited portable jump did not swap" ($markerNow -match ('"tag":"' + [regex]::Escape($jumpTag) + '"'))
+            $backups = @(Get-ChildItem (Join-Path $root 'install') -Filter 'prismlauncher.exe.bak-*')
+            Check "rate-limited portable jump made no backup" ($backups.Count -eq 3)
+        }
+        else {
+            Write-Output "SKIP rate-limited official installer fallback (where.exe not available to stage a mock)"
         }
     }
 
