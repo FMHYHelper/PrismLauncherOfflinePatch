@@ -32,6 +32,11 @@
 # rate-limit check and, when the Windows updater would hit that limit,
 # Prism's official Windows installer from the upstream repository.
 #
+# The helper also turns off Prism's own automatic update check in
+# prismlauncher_update.cfg, because patched builds update through this
+# helper and Prism's check calls GitHub's rate-limited API. Prism's manual
+# Check for Updates menu still works.
+#
 # Files:
 #   .update-patcher.json  - marker written next to the installed exe; its
 #                           ignored field records a version the user chose
@@ -289,6 +294,145 @@ function Start-Prism([string]$DirPath, [string]$Arguments) {
     }
 }
 
+function Get-PrismDataDir([string]$DirPath, [string]$Arguments) {
+    # Mirrors Prism's own data-folder choice on Windows: --dir/-d on the
+    # command line, then PRISMLAUNCHER_DATA_DIR, then a portable UserData
+    # folder or portable.txt beside the exe, then %APPDATA%\PrismLauncher.
+    $dataArg = ''
+    if (-not [string]::IsNullOrEmpty($Arguments)) {
+        $opts = [Text.RegularExpressions.RegexOptions]::IgnoreCase
+        $patterns = @(
+            '(?:^|\s)--dir(?:=|\s+)(?:"([^"]+)"|''([^'']+)''|(\S+))',
+            '(?:^|\s)-d(?:\s+|=)(?:"([^"]+)"|''([^'']+)''|(\S+))'
+        )
+        foreach ($pat in $patterns) {
+            $m = [regex]::Match($Arguments, $pat, $opts)
+            if ($m.Success) {
+                foreach ($g in 1..3) {
+                    if ($m.Groups[$g].Success -and $m.Groups[$g].Value) {
+                        $dataArg = $m.Groups[$g].Value
+                        break
+                    }
+                }
+                if ($dataArg) { break }
+            }
+        }
+    }
+    if ($dataArg) {
+        $expanded = [Environment]::ExpandEnvironmentVariables($dataArg)
+        if (-not [IO.Path]::IsPathRooted($expanded)) { $expanded = Join-Path $DirPath $expanded }
+        try { return [IO.Path]::GetFullPath($expanded) } catch { }
+    }
+    if ($env:PRISMLAUNCHER_DATA_DIR) {
+        $expanded = [Environment]::ExpandEnvironmentVariables([string]$env:PRISMLAUNCHER_DATA_DIR)
+        if (-not [IO.Path]::IsPathRooted($expanded)) { $expanded = Join-Path $DirPath $expanded }
+        try { return [IO.Path]::GetFullPath($expanded) } catch { }
+    }
+    $userData = Join-Path $DirPath 'UserData'
+    if (Test-Path -LiteralPath $userData -PathType Container) {
+        try { return [IO.Path]::GetFullPath($userData) } catch { }
+    }
+    if (Test-Path -LiteralPath (Join-Path $DirPath 'portable.txt')) {
+        try { return [IO.Path]::GetFullPath($DirPath) } catch { }
+    }
+    $appData = $env:APPDATA
+    if (-not $appData) { $appData = [Environment]::GetFolderPath('ApplicationData') }
+    if ($appData) {
+        try { return [IO.Path]::GetFullPath((Join-Path $appData 'PrismLauncher')) } catch { }
+    }
+    return ''
+}
+
+function Disable-PrismAutoUpdateCheck([string]$DirPath, [string]$Arguments) {
+    # Prism's own daily check starts prismlauncher_updater.exe --check-only,
+    # which calls GitHub's unauthenticated API and pops an error once the
+    # hourly budget is spent. Patched builds update through this helper, so
+    # turn off only that automatic check in Prism's own settings file and
+    # leave every other key and section untouched. Prism still checks on
+    # launch when update_interval is 0 ("On Launch"), even with auto_check
+    # false, so a zero interval moves to the default day. A write is
+    # best-effort: never block a launch or update over it.
+    try {
+        $dataDir = Get-PrismDataDir $DirPath $Arguments
+        if (-not $dataDir) { return }
+        $cfg = Join-Path $dataDir 'prismlauncher_update.cfg'
+        $hadFile = Test-Path -LiteralPath $cfg
+        $lines = @()
+        if ($hadFile) { $lines = @(Get-Content -LiteralPath $cfg) }
+        $out = New-Object System.Collections.Generic.List[string]
+        $inGeneral = $false
+        $sawGeneral = $false
+        $sawKey = $false
+        $changed = $false
+        foreach ($line in $lines) {
+            $trim = $line.Trim()
+            if ($trim -match '^\[(.+)\]$') {
+                if ($inGeneral -and -not $sawKey) {
+                    [void]$out.Add('auto_check=false')
+                    $sawKey = $true
+                    $changed = $true
+                }
+                $inGeneral = ($Matches[1] -ieq 'General')
+                if ($inGeneral) { $sawGeneral = $true }
+                [void]$out.Add($line)
+                continue
+            }
+            if ($inGeneral -and $trim -match '^auto_check\s*=') {
+                if (-not $sawKey) {
+                    if ($trim -notmatch '^auto_check\s*=\s*false\s*$') { $changed = $true }
+                    [void]$out.Add('auto_check=false')
+                    $sawKey = $true
+                }
+                else {
+                    $changed = $true
+                }
+                continue
+            }
+            if ($inGeneral -and $trim -match '^update_interval\s*=\s*(.*)$') {
+                $iv = 0
+                if ([int]::TryParse($Matches[1].Trim(), [ref]$iv) -and $iv -eq 0) {
+                    [void]$out.Add('update_interval=86400')
+                    $changed = $true
+                    continue
+                }
+            }
+            [void]$out.Add($line)
+        }
+        if ($inGeneral -and -not $sawKey) {
+            [void]$out.Add('auto_check=false')
+            $sawKey = $true
+            $changed = $true
+        }
+        if (-not $sawGeneral) {
+            if ($out.Count -gt 0 -and $out[$out.Count - 1] -ne '') { [void]$out.Add('') }
+            [void]$out.Add('[General]')
+            [void]$out.Add('auto_check=false')
+            $changed = $true
+        }
+        if ($hadFile -and -not $changed) { return }
+        if (-not (Test-Path -LiteralPath $dataDir)) {
+            New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
+        }
+        $tmp = $cfg + '.tmp-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
+        try {
+            [IO.File]::WriteAllText($tmp, (($out -join "`r`n") + "`r`n"), (New-Object System.Text.UTF8Encoding($false)))
+            if ($hadFile) {
+                [IO.File]::Replace($tmp, $cfg, [NullString]::Value)
+            }
+            else {
+                Move-Item -LiteralPath $tmp -Destination $cfg -Force
+            }
+        }
+        finally {
+            if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+        }
+        Add-Log ("disabled Prism's automatic update check (" + $cfg + ")")
+    }
+    catch {
+        Add-Log ("could not disable Prism's automatic update check: " + $_.Exception.Message)
+    }
+}
+
 function Get-GitHubCoreRemaining {
     # The official updater fetches GitHub's unauthenticated release list
     # before it downloads anything; that budget is 60 requests an hour per
@@ -497,7 +641,7 @@ function Write-Marker([string]$DirPath, [hashtable]$M) {
 function Add-IgnoreMarker([string]$DirPath, [string]$IgnoredTag) {
     # Records "the user chose to skip this exact version" on the marker,
     # keeping every field it already carries.
-    $rec = @{ helper = 'kit-33' }
+    $rec = @{ helper = 'kit-34' }
     $m = Read-Marker $DirPath
     if ($m) {
         foreach ($p in $m.PSObject.Properties) { $rec[$p.Name] = $p.Value }
@@ -728,7 +872,7 @@ function Invoke-Update([hashtable]$Release, [string]$DirPath, [bool]$NonInteract
             sha256       = $placed
             repo         = $Repo
             installed_at = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
-            helper       = 'kit-33'
+            helper       = 'kit-34'
         }
         # an ignore of an OLDER version carries forward; installing the
         # ignored version itself is what clears it
@@ -983,6 +1127,7 @@ function Enable-Launch {
         return
     }
     $dir = Resolve-InstallDir
+    Disable-PrismAutoUpdateCheck $dir ''
     if (-not (Test-Path -LiteralPath $StableDir)) { New-Item -ItemType Directory -Force -Path $StableDir | Out-Null }
     $stableScript = Join-Path $StableDir 'update-patcher.ps1'
     $srcPath = [IO.Path]::GetFullPath($PSCommandPath)
@@ -1289,6 +1434,13 @@ switch ($Mode) {
     }
     'apply' {
         $dir = Resolve-InstallDir
+        $argText = $PrismArgs
+        if (-not $argText -and $Rest -and $Rest.Count -gt 0) {
+            $parts = @()
+            foreach ($a in $Rest) { $parts += (ConvertTo-QuotedArgument ([string]$a)) }
+            $argText = $parts -join ' '
+        }
+        Disable-PrismAutoUpdateCheck $dir $argText
         $st = Get-InstalledState $dir
         Info ("Prism Launcher folder: " + $dir)
         Info ("Installed: " + $(if ($st.tag) { $st.tag } else { 'unknown version' }) + " | latest patched release: " + $release.tag)
@@ -1359,6 +1511,7 @@ switch ($Mode) {
         }
         $startAfter = $true
         try {
+            Disable-PrismAutoUpdateCheck $dir $launchArgs
             if (Test-LauncherRunning) {
                 # The user opened the shortcut while Prism was already
                 # running; starting another copy is the launcher's business.
@@ -1483,6 +1636,7 @@ switch ($Mode) {
         # notification when a swap must wait for the user. Requires the
         # helper to know the folder: run update-prism.cmd once first.
         $dir = Resolve-InstallDir
+        Disable-PrismAutoUpdateCheck $dir ''
         $st = Get-InstalledState $dir
         $action = Resolve-Action $release $st $dir
         # One visible line stating the decision. The scheduled task prints to

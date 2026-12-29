@@ -893,3 +893,42 @@ rate limit blocked its checks too.
 - Changed: `updater/update-patcher.ps1`, `updater/update-patcher.sh`,
   `scripts/selftest-helper.ps1`, `README.md`,
   `docs/release-notes-template.md`, this section, and KIT-VERSION.
+
+### The helper stops Prism's own automatic update check (kit 34)
+
+Prism 12.0.0 on Windows still starts its own updater for a daily automatic
+check (`prismlauncher_updater.exe --check-only --dir <data folder> --debug`),
+which fetches the release list from GitHub's unauthenticated API. Once the
+hourly budget is spent, Prism shows an Update Check Error dialog after the
+check fails, even when the helper's launch check and version-jump fallback
+worked as designed. The settings live in `prismlauncher_update.cfg` in
+Prism's data folder: `auto_check` defaults to true and `update_interval`
+defaults to one day. An interval of `0` (On Launch) also runs a check in
+Prism's constructor even when `auto_check` is false.
+
+- The Windows helper resolves Prism's data folder the same way Prism does:
+  `--dir`/`-d` passed through `-PrismArgs` or remaining arguments, then
+  `PRISMLAUNCHER_DATA_DIR`, then a portable `UserData` folder or
+  `portable.txt` beside `prismlauncher.exe`, then
+  `%APPDATA%\PrismLauncher`.
+- `Disable-PrismAutoUpdateCheck` edits only `prismlauncher_update.cfg`: it
+  sets `auto_check=false` under `[General]`, keeps every other key, section
+  and value, creates the file or section when missing, and moves
+  `update_interval=0` to the daily default `86400` so Prism's On Launch
+  branch stays quiet too. Writes go through a temp file and atomic replace;
+  a failure is logged and never blocks a launch or update. Prism's manual
+  Check for Updates menu is unchanged.
+- It runs from `apply`, `launch` (before starting Prism or handing off to
+  the official updater or installer), `auto`, and `enable-launch`.
+- The Windows self-test isolates `APPDATA` inside its sandbox and adds
+  stage 17: default data folder, `PRISMLAUNCHER_DATA_DIR`, portable
+  `UserData`, `portable.txt` with `update_interval=0`, `launch --dir`, and
+  `auto`. It checks that `auto_check=false` is written, other settings and
+  `[skip]` stay intact, and a second run leaves the file byte-for-byte
+  unchanged. CI remains the behavioral check.
+- `update-patcher.sh` only bumps its marker `helper` field to `kit-34`;
+  this kit's config change covers the Windows helper, where the reported
+  jump and automatic-check failures were seen.
+- Changed: `updater/update-patcher.ps1`, `updater/update-patcher.sh`,
+  `scripts/selftest-helper.ps1`, `README.md`,
+  `docs/release-notes-template.md`, this section, and KIT-VERSION.

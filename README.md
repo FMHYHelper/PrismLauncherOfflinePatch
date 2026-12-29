@@ -249,7 +249,18 @@ cases the helper never swaps the exe or changes the marker; once the
 official update has run, the next launch offers the patched build for the
 new line. `update-prism.cmd` and the background check never swap across a
 jump either; once the official update has run, the next check offers the
-patched build. The wrappers:
+patched build.
+
+Prism's own automatic update check also starts the built-in updater, which
+calls GitHub's unauthenticated API and shows an error once the rate limit is
+spent. The Windows helper switches that automatic check off in Prism's
+`prismlauncher_update.cfg` whenever it runs (`apply`, `launch`, `auto`, or
+`update-launch-enable.cmd`), keeping the rest of that file and following a
+custom data folder from `--dir`, `PRISMLAUNCHER_DATA_DIR` or portable mode.
+An On Launch interval (0) is moved to the daily default so Prism does not
+check at startup anyway. Prism's manual Check for Updates menu still works;
+turning the automatic check back on in Prism's settings only lasts until
+the helper runs again. The wrappers:
 
 - `update-launch-enable.cmd` - recommended: makes your existing Prism
   Launcher shortcuts (Desktop, Start Menu, taskbar) run the launch check

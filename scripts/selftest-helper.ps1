@@ -36,6 +36,11 @@
 #   16. on Windows, a jump with GitHub's API budget spent opens Prism's
 #       official installer instead (mock, no network), while a portable
 #       copy is told to wait - still without swapping the exe or marker.
+#   17. on Windows, the helper turns off Prism's own automatic update check
+#       in prismlauncher_update.cfg (default, PRISMLAUNCHER_DATA_DIR,
+#       portable UserData and portable.txt locations, and --dir passed to
+#       launch) while preserving other settings, and moves an on-launch
+#       interval (0) to the daily default so Prism does not check anyway.
 #
 # A red self-test keeps the release from publishing (the publish job waits
 # on this one). Exit code 0 = all checks passed.
@@ -80,6 +85,12 @@ if ($Platform -eq 'windows') {
     $isolatedLocal = Join-Path $root 'localappdata'
     New-Item -ItemType Directory -Force -Path $isolatedLocal | Out-Null
     $env:LOCALAPPDATA = $isolatedLocal
+    # Prism's data folder defaults under APPDATA; keep its update settings
+    # inside the sandbox too.
+    $isolatedAppData = Join-Path $root 'appdata'
+    New-Item -ItemType Directory -Force -Path $isolatedAppData | Out-Null
+    $env:APPDATA = $isolatedAppData
+    Remove-Item Env:PRISMLAUNCHER_DATA_DIR -ErrorAction SilentlyContinue
 }
 
 try {
@@ -175,7 +186,7 @@ try {
     # The echo itself must be Write-Host, never Write-Output: a function's own
     # Write-Output rides in the return value just the same (run #33, kit 23's
     # echo put the log lines back inside $rc and every platform died again).
-    function Invoke-Helper([string]$Mode, [string]$SourceOverride, [switch]$Yes, [switch]$NoStart) {
+    function Invoke-Helper([string]$Mode, [string]$SourceOverride, [switch]$Yes, [switch]$NoStart, [string]$PrismArgs = '') {
         $src = $SourceOverride
         if (-not $src) { $src = $SourceDir }
         $extra = @()
@@ -185,6 +196,7 @@ try {
         if ($NoStart) {
             if ($Platform -eq 'windows') { $extra += '-NoStart' } else { $extra += '--no-start' }
         }
+        if ($PrismArgs -and $Platform -eq 'windows') { $extra += @('-PrismArgs', $PrismArgs) }
         $prevEap = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'   # native stderr must not stop us (5.1 trap)
         try {
@@ -667,6 +679,97 @@ try {
         else {
             Write-Output "SKIP rate-limited official installer fallback (where.exe not available to stage a mock)"
         }
+
+        # ---- 17. helper turns off Prism's automatic update check -----------
+        # Prism's own daily check runs prismlauncher_updater.exe --check-only
+        # against GitHub's unauthenticated API and pops an Update Check Error
+        # once the rate limit is spent. The helper sets auto_check=false in
+        # Prism's prismlauncher_update.cfg and keeps every other setting and
+        # section, following Prism's data-folder choice.
+        $prismData = Join-Path $env:APPDATA 'PrismLauncher'
+        New-Item -ItemType Directory -Force -Path $prismData | Out-Null
+        $updateCfg = Join-Path $prismData 'prismlauncher_update.cfg'
+        $cfgSeed = "[General]`r`nallow_beta=false`r`nauto_check=true`r`nupdate_interval=86400`r`nlast_check=2026-12-26T15:18:20`r`n`r`n[skip]`r`n11.1.1=true`r`n"
+        [IO.File]::WriteAllText($updateCfg, $cfgSeed, (New-Object System.Text.UTF8Encoding($false)))
+        $rc16 = Invoke-Helper 'apply' ''
+        Check "apply disables Prism's automatic update check (exit 0)" ($rc16 -eq 0)
+        $cfgGot = Get-Content -LiteralPath $updateCfg -Raw
+        Check "auto_check is now false" ($cfgGot -match '(?m)^auto_check=false\r?$')
+        Check "other update settings stay intact" (
+            ($cfgGot -match '(?m)^allow_beta=false\r?$') -and
+            ($cfgGot -match '(?m)^update_interval=86400\r?$') -and
+            ($cfgGot -match '(?m)^last_check=2026-12-26T15:18:20\r?$'))
+        Check "skip section stays intact" ($cfgGot -match '(?ms)^\[skip\]\r?\n11\.1\.1=true')
+        $cfgBefore = Get-Content -LiteralPath $updateCfg -Raw
+        $rc16b = Invoke-Helper 'apply' ''
+        Check "second apply exits 0" ($rc16b -eq 0)
+        Check "auto_check=false is left alone" ((Get-Content -LiteralPath $updateCfg -Raw) -ceq $cfgBefore)
+
+        $envData = Join-Path $root 'data-env'
+        New-Item -ItemType Directory -Force -Path $envData | Out-Null
+        $envCfg = Join-Path $envData 'prismlauncher_update.cfg'
+        [IO.File]::WriteAllText($envCfg, "[General]`r`nauto_check=true`r`n", (New-Object System.Text.UTF8Encoding($false)))
+        try {
+            $env:PRISMLAUNCHER_DATA_DIR = $envData
+            $rc16c = Invoke-Helper 'apply' ''
+        }
+        finally { Remove-Item Env:PRISMLAUNCHER_DATA_DIR -ErrorAction SilentlyContinue }
+        Check "PRISMLAUNCHER_DATA_DIR override exits 0" ($rc16c -eq 0)
+        Check "PRISMLAUNCHER_DATA_DIR config gets auto_check=false" (
+            (Get-Content -LiteralPath $envCfg -Raw) -match '(?m)^auto_check=false\r?$')
+
+        $userDataDir = Join-Path $root 'install/UserData'
+        New-Item -ItemType Directory -Force -Path $userDataDir | Out-Null
+        $udCfg = Join-Path $userDataDir 'prismlauncher_update.cfg'
+        [IO.File]::WriteAllText($udCfg, "[General]`r`nauto_check=true`r`n", (New-Object System.Text.UTF8Encoding($false)))
+        $udGot = ''
+        try {
+            $rc16d = Invoke-Helper 'apply' ''
+            if (Test-Path -LiteralPath $udCfg) { $udGot = Get-Content -LiteralPath $udCfg -Raw }
+        }
+        finally { Remove-Item -LiteralPath $userDataDir -Recurse -Force -ErrorAction SilentlyContinue }
+        Check "portable UserData apply exits 0" ($rc16d -eq 0)
+        Check "portable UserData config gets auto_check=false" (
+            $udGot -match '(?m)^auto_check=false\r?$')
+
+        # portable.txt moves the data folder to the install folder itself;
+        # update_interval=0 means "On Launch", which Prism runs even when
+        # auto_check is false, so the helper moves it to the daily default.
+        $portableTxt = Join-Path $root 'install/portable.txt'
+        $portableCfg = Join-Path $root 'install/prismlauncher_update.cfg'
+        [IO.File]::WriteAllText($portableTxt, "portable`n", (New-Object System.Text.UTF8Encoding($false)))
+        [IO.File]::WriteAllText($portableCfg, "[General]`r`nauto_check=true`r`nupdate_interval=0`r`n", (New-Object System.Text.UTF8Encoding($false)))
+        $ptGot = ''
+        try {
+            $rc16e = Invoke-Helper 'apply' ''
+            if (Test-Path -LiteralPath $portableCfg) { $ptGot = Get-Content -LiteralPath $portableCfg -Raw }
+        }
+        finally {
+            Remove-Item -LiteralPath $portableTxt -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $portableCfg -Force -ErrorAction SilentlyContinue
+        }
+        Check "portable.txt apply exits 0" ($rc16e -eq 0)
+        Check "portable.txt config gets auto_check=false" ($ptGot -match '(?m)^auto_check=false\r?$')
+        Check "on-launch interval moves to the daily default" ($ptGot -match '(?m)^update_interval=86400\r?$')
+
+        $customData = Join-Path $root 'install/custom-data'
+        New-Item -ItemType Directory -Force -Path $customData | Out-Null
+        $customCfg = Join-Path $customData 'prismlauncher_update.cfg'
+        [IO.File]::WriteAllText($customCfg, "[General]`r`nauto_check=true`r`n", (New-Object System.Text.UTF8Encoding($false)))
+        $cdGot = ''
+        try {
+            $rc16f = Invoke-Helper 'launch' '' -NoStart -PrismArgs '--dir=custom-data'
+            if (Test-Path -LiteralPath $customCfg) { $cdGot = Get-Content -LiteralPath $customCfg -Raw }
+        }
+        finally { Remove-Item -LiteralPath $customData -Recurse -Force -ErrorAction SilentlyContinue }
+        Check "launch with --dir exits 0" ($rc16f -eq 0)
+        Check "launch --dir config gets auto_check=false" ($cdGot -match '(?m)^auto_check=false\r?$')
+
+        [IO.File]::WriteAllText($updateCfg, $cfgSeed, (New-Object System.Text.UTF8Encoding($false)))
+        $rc16g = Invoke-Helper 'auto' ''
+        Check "auto exits 0" ($rc16g -eq 0)
+        Check "auto disables Prism's automatic update check" (
+            (Get-Content -LiteralPath $updateCfg -Raw) -match '(?m)^auto_check=false\r?$')
     }
 
     Write-Output ""
